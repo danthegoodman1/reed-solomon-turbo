@@ -1,0 +1,433 @@
+//! The public `ReedSolomon` codec: systematic encode, verify, and
+//! reconstruct, all routed through the shared [`Kernel`] row operation.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, PoisonError, RwLock};
+
+use crate::kernel::{Kernel, ScalarKernel};
+use crate::matrix::{self, Matrix};
+
+/// Maximum total shard count (data + parity) representable in GF(2^8).
+const MAX_TOTAL: usize = 256;
+
+/// Verify recomputes parity through a fixed stack buffer of this many bytes
+/// per chunk so it stays allocation-free at any shard length.
+const VERIFY_CHUNK: usize = 1024;
+
+const EMPTY: &[u8] = &[];
+
+/// Errors returned by [`ReedSolomon`] operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Error {
+    /// [`ReedSolomon::new`] was given `data == 0`, `parity == 0`, or
+    /// `data + parity > 256`.
+    InvalidShardCounts,
+    /// The number of shards passed to an operation does not match the
+    /// encoder's configuration (`data + parity` shards, or for
+    /// [`ReedSolomon::encode_sep`] exactly `data` inputs and `parity`
+    /// outputs).
+    WrongShardCount,
+    /// Shards of length zero were passed. Like `reed-solomon-erasure`, every
+    /// operation rejects zero-length shards.
+    EmptyShards,
+    /// Not all shards have the same length. Every shard (including the
+    /// buffers of missing shards passed to reconstruction) must be exactly
+    /// the shard length.
+    ShardLengthMismatch,
+    /// Fewer than `data` shards are present, so reconstruction is
+    /// impossible.
+    NotEnoughShards,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Error::InvalidShardCounts => {
+                "data and parity shard counts must each be >= 1 and sum to at most 256"
+            }
+            Error::WrongShardCount => "number of shards does not match the encoder's configuration",
+            Error::EmptyShards => "shards must have nonzero length",
+            Error::ShardLengthMismatch => "all shards must have the same length",
+            Error::NotEnoughShards => {
+                "fewer shards present than data shards; reconstruction impossible"
+            }
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// 256-bit bitmap of which shard indices are present; the inversion-cache
+/// key. The decode plan is a pure function of this bitmap (plus the encoder
+/// configuration), because the k source rows are always the first k present
+/// shards in ascending order.
+type PresentSet = [u64; 4];
+
+/// Cached result of inverting the decode submatrix for one erasure pattern.
+#[derive(Debug)]
+struct DecodePlan {
+    /// Row-major kernel coefficient block: one row of `data` coefficients
+    /// per missing data shard (ascending shard order). Applied to the first
+    /// k present shards (ascending), it reproduces the missing data shards.
+    data_rows: Vec<u8>,
+    /// Number of rows in `data_rows`.
+    missing_data: usize,
+}
+
+/// A systematic Reed-Solomon erasure codec over GF(2^8) for `data` + `parity`
+/// shards (`data >= 1`, `parity >= 1`, `data + parity <= 256`).
+///
+/// Uses the Backblaze systematic Vandermonde construction and is
+/// byte-compatible with `klauspost/reedsolomon` (Go) and
+/// `reed-solomon-erasure`: identical data produces identical parity.
+///
+/// All methods take `&self` and are safe to call concurrently from multiple
+/// threads. Hot paths perform no heap allocation, with one exception: the
+/// first time a given erasure pattern is reconstructed, the inverted decode
+/// matrix is computed and memoized (subsequent reconstructions of that
+/// pattern are allocation-free). That inversion cache is unbounded: it keeps
+/// one small entry per distinct erasure pattern seen over the codec's
+/// lifetime (a revised caching strategy is planned for a later phase).
+#[derive(Debug)]
+pub struct ReedSolomon {
+    data_shards: usize,
+    parity_shards: usize,
+    /// The `(data+parity) × data` systematic encoding matrix; top `data` rows
+    /// are the identity, bottom `parity` rows generate parity.
+    matrix: Matrix,
+    kernel: ScalarKernel,
+    /// Erasure-pattern inversion cache; see [`DecodePlan`].
+    plans: RwLock<HashMap<PresentSet, Arc<DecodePlan>>>,
+}
+
+impl ReedSolomon {
+    /// Creates a codec for `data` data shards plus `parity` parity shards.
+    ///
+    /// # Errors
+    /// [`Error::InvalidShardCounts`] unless `data >= 1`, `parity >= 1`, and
+    /// `data + parity <= 256`.
+    pub fn new(data: usize, parity: usize) -> Result<Self, Error> {
+        let total = match data.checked_add(parity) {
+            Some(t) if t <= MAX_TOTAL => t,
+            _ => return Err(Error::InvalidShardCounts),
+        };
+        if data == 0 || parity == 0 {
+            return Err(Error::InvalidShardCounts);
+        }
+        let matrix = matrix::systematic(data, total);
+        debug_assert!(matrix.row_count() == total && matrix.col_count() == data);
+        Ok(ReedSolomon {
+            data_shards: data,
+            parity_shards: parity,
+            matrix,
+            kernel: ScalarKernel,
+            plans: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Number of data shards this codec was configured with.
+    pub fn data_shards(&self) -> usize {
+        self.data_shards
+    }
+
+    /// Number of parity shards this codec was configured with.
+    pub fn parity_shards(&self) -> usize {
+        self.parity_shards
+    }
+
+    /// Total shard count (`data + parity`).
+    pub fn total_shards(&self) -> usize {
+        self.data_shards + self.parity_shards
+    }
+
+    /// Fills the parity shards from the data shards.
+    ///
+    /// `shards` must contain exactly `data + parity` equal-length shards:
+    /// the data shards first (read), then the parity shards (overwritten).
+    ///
+    /// # Errors
+    /// [`Error::WrongShardCount`], [`Error::ShardLengthMismatch`], or
+    /// [`Error::EmptyShards`] (zero-length shards are rejected, matching
+    /// `reed-solomon-erasure`). On error no shard is modified.
+    pub fn encode(&self, shards: &mut [impl AsMut<[u8]>]) -> Result<(), Error> {
+        let (k, m) = (self.data_shards, self.parity_shards);
+        if shards.len() != k + m {
+            return Err(Error::WrongShardCount);
+        }
+        let (data, parity) = shards.split_at_mut(k);
+        let mut inputs: [&[u8]; MAX_TOTAL] = [EMPTY; MAX_TOTAL];
+        for (slot, s) in inputs.iter_mut().zip(data.iter_mut()) {
+            *slot = AsMut::as_mut(s);
+        }
+        let mut outputs: [&mut [u8]; MAX_TOTAL] = core::array::from_fn(|_| Default::default());
+        for (slot, s) in outputs.iter_mut().zip(parity.iter_mut()) {
+            *slot = AsMut::as_mut(s);
+        }
+        self.encode_refs(&inputs[..k], &mut outputs[..m])
+    }
+
+    /// [`encode`](Self::encode) with data and parity in separate borrows:
+    /// reads the `data` slices, overwrites the `parity` slices.
+    ///
+    /// # Errors
+    /// Same as [`encode`](Self::encode).
+    pub fn encode_sep(&self, data: &[&[u8]], parity: &mut [&mut [u8]]) -> Result<(), Error> {
+        if data.len() != self.data_shards || parity.len() != self.parity_shards {
+            return Err(Error::WrongShardCount);
+        }
+        self.encode_refs(data, parity)
+    }
+
+    /// Shared validated core of `encode`/`encode_sep`.
+    fn encode_refs(&self, data: &[&[u8]], parity: &mut [&mut [u8]]) -> Result<(), Error> {
+        let (k, m) = (self.data_shards, self.parity_shards);
+        debug_assert!(data.len() == k && parity.len() == m);
+        let len = data[0].len();
+        if data.iter().any(|s| s.len() != len) || parity.iter().any(|s| s.len() != len) {
+            return Err(Error::ShardLengthMismatch);
+        }
+        if len == 0 {
+            return Err(Error::EmptyShards);
+        }
+        // Parity rows k..k+m of the systematic matrix are one contiguous
+        // row-major coefficient block — exactly the kernel's shape.
+        self.kernel
+            .mul_add_rows(parity, data, self.matrix.row_block(k, k + m), false);
+        Ok(())
+    }
+
+    /// Returns `Ok(true)` iff the parity shards are consistent with the data
+    /// shards (i.e. re-encoding would reproduce them exactly).
+    ///
+    /// `shards` must contain all `data + parity` shards in order.
+    /// Allocation-free: parity is recomputed and compared through a fixed
+    /// stack chunk buffer.
+    ///
+    /// # Errors
+    /// [`Error::WrongShardCount`], [`Error::ShardLengthMismatch`], or
+    /// [`Error::EmptyShards`].
+    pub fn verify(&self, shards: &[impl AsRef<[u8]>]) -> Result<bool, Error> {
+        let (k, m) = (self.data_shards, self.parity_shards);
+        if shards.len() != k + m {
+            return Err(Error::WrongShardCount);
+        }
+        let mut refs: [&[u8]; MAX_TOTAL] = [EMPTY; MAX_TOTAL];
+        for (slot, s) in refs.iter_mut().zip(shards) {
+            *slot = s.as_ref();
+        }
+        let refs = &refs[..k + m];
+        let len = refs[0].len();
+        if refs.iter().any(|s| s.len() != len) {
+            return Err(Error::ShardLengthMismatch);
+        }
+        if len == 0 {
+            return Err(Error::EmptyShards);
+        }
+        let mut buf = [0u8; VERIFY_CHUNK];
+        let mut chunk_in: [&[u8]; MAX_TOTAL] = [EMPTY; MAX_TOTAL];
+        for p in 0..m {
+            let row = self.matrix.row(k + p);
+            let mut off = 0;
+            while off < len {
+                let c = VERIFY_CHUNK.min(len - off);
+                for (slot, s) in chunk_in.iter_mut().zip(&refs[..k]) {
+                    *slot = &s[off..off + c];
+                }
+                let out: &mut [u8] = &mut buf[..c];
+                self.kernel
+                    .mul_add_rows(&mut [out], &chunk_in[..k], row, false);
+                if buf[..c] != refs[k + p][off..off + c] {
+                    return Ok(false);
+                }
+                off += c;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Restores all missing shards (data and parity) in place.
+    ///
+    /// Each element is `(buffer, present)`. Present shards are read; missing
+    /// shards must already have buffers of exactly the shard length, are
+    /// filled in place, and get their flag set to `true` on success. With
+    /// nothing missing this is a no-op success; shards are never reallocated
+    /// or resized.
+    ///
+    /// # Errors
+    /// [`Error::WrongShardCount`], [`Error::ShardLengthMismatch`] (all
+    /// buffers, missing ones included, must share one length),
+    /// [`Error::EmptyShards`], or [`Error::NotEnoughShards`] when fewer than
+    /// `data` shards are present (shards and flags are left untouched).
+    pub fn reconstruct(
+        &self,
+        shards: &mut [(impl AsRef<[u8]> + AsMut<[u8]>, bool)],
+    ) -> Result<(), Error> {
+        self.reconstruct_impl(shards, false)
+    }
+
+    /// Like [`reconstruct`](Self::reconstruct) but restores only the data
+    /// shards; missing parity shards keep `present == false` and their
+    /// buffers are not modified.
+    ///
+    /// # Errors
+    /// Same as [`reconstruct`](Self::reconstruct).
+    pub fn reconstruct_data(
+        &self,
+        shards: &mut [(impl AsRef<[u8]> + AsMut<[u8]>, bool)],
+    ) -> Result<(), Error> {
+        self.reconstruct_impl(shards, true)
+    }
+
+    fn reconstruct_impl<T: AsRef<[u8]> + AsMut<[u8]>>(
+        &self,
+        shards: &mut [(T, bool)],
+        data_only: bool,
+    ) -> Result<(), Error> {
+        let (k, m) = (self.data_shards, self.parity_shards);
+        if shards.len() != k + m {
+            return Err(Error::WrongShardCount);
+        }
+        let len = shards[0].0.as_ref().len();
+        if shards.iter().any(|(s, _)| s.as_ref().len() != len) {
+            return Err(Error::ShardLengthMismatch);
+        }
+        if len == 0 {
+            return Err(Error::EmptyShards);
+        }
+
+        let mut present = 0usize;
+        let mut missing_data = 0usize;
+        let mut key: PresentSet = [0; 4];
+        for (idx, (_, ok)) in shards.iter().enumerate() {
+            if *ok {
+                present += 1;
+                key[idx / 64] |= 1 << (idx % 64);
+            } else if idx < k {
+                missing_data += 1;
+            }
+        }
+        let missing_parity = (k + m) - present - missing_data;
+        if missing_data == 0 && (data_only || missing_parity == 0) {
+            return Ok(());
+        }
+        if present < k {
+            return Err(Error::NotEnoughShards);
+        }
+
+        // Stage 1: rebuild the missing data shards from the first k present
+        // shards, using the cached inverted decode matrix for this pattern.
+        if missing_data > 0 {
+            let plan = self.decode_plan(key);
+            debug_assert_eq!(plan.missing_data, missing_data);
+            let mut inputs: [&[u8]; MAX_TOTAL] = [EMPTY; MAX_TOTAL];
+            let mut outputs: [&mut [u8]; MAX_TOTAL] = core::array::from_fn(|_| Default::default());
+            let (mut n_in, mut n_out) = (0, 0);
+            for (idx, (buf, ok)) in shards.iter_mut().enumerate() {
+                if *ok {
+                    if n_in < k {
+                        inputs[n_in] = T::as_ref(buf);
+                        n_in += 1;
+                    }
+                } else if idx < k {
+                    // Plan rows and outputs are both in ascending shard
+                    // order, so row j of the plan targets outputs[j].
+                    outputs[n_out] = T::as_mut(buf);
+                    n_out += 1;
+                }
+            }
+            debug_assert!(n_in == k && n_out == missing_data);
+            self.kernel
+                .mul_add_rows(&mut outputs[..n_out], &inputs[..k], &plan.data_rows, false);
+            for (_, ok) in shards[..k].iter_mut() {
+                *ok = true;
+            }
+        }
+
+        // Stage 2: re-encode any missing parity shards from the (now
+        // complete) data shards, one encoding-matrix row per output.
+        if !data_only {
+            let mut inputs: [&[u8]; MAX_TOTAL] = [EMPTY; MAX_TOTAL];
+            let mut outputs: [&mut [u8]; MAX_TOTAL] = core::array::from_fn(|_| Default::default());
+            let mut rows: [usize; MAX_TOTAL] = [0; MAX_TOTAL];
+            let mut n_out = 0;
+            for (idx, (buf, ok)) in shards.iter_mut().enumerate() {
+                if idx < k {
+                    debug_assert!(*ok);
+                    inputs[idx] = T::as_ref(buf);
+                } else if !*ok {
+                    outputs[n_out] = T::as_mut(buf);
+                    rows[n_out] = idx;
+                    n_out += 1;
+                }
+            }
+            for o in 0..n_out {
+                self.kernel.mul_add_rows(
+                    &mut outputs[o..o + 1],
+                    &inputs[..k],
+                    self.matrix.row(rows[o]),
+                    false,
+                );
+            }
+            for (_, ok) in shards[k..].iter_mut() {
+                *ok = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetches (or computes and caches) the decode plan for an erasure
+    /// pattern. The only allocating path reachable from reconstruction, and
+    /// only on the first sighting of a pattern.
+    fn decode_plan(&self, key: PresentSet) -> Arc<DecodePlan> {
+        if let Some(plan) = self
+            .plans
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
+            return Arc::clone(plan);
+        }
+        let plan = Arc::new(self.build_plan(&key));
+        let mut map = self.plans.write().unwrap_or_else(PoisonError::into_inner);
+        // Two racing threads compute identical plans; keep whichever landed.
+        Arc::clone(map.entry(key).or_insert(plan))
+    }
+
+    fn build_plan(&self, key: &PresentSet) -> DecodePlan {
+        let k = self.data_shards;
+        let total = k + self.parity_shards;
+        let present = |idx: usize| (key[idx / 64] >> (idx % 64)) & 1 == 1;
+        // The k source rows: first k present shards, ascending — must match
+        // the input-gathering order in `reconstruct_impl`.
+        let mut chosen = Vec::with_capacity(k);
+        for idx in 0..total {
+            if present(idx) {
+                chosen.push(idx);
+                if chosen.len() == k {
+                    break;
+                }
+            }
+        }
+        debug_assert_eq!(chosen.len(), k);
+        // chosen_values = sub × data  =>  data = sub⁻¹ × chosen_values.
+        let sub = self.matrix.select_rows(&chosen);
+        let inverted = sub.invert().expect(
+            "any k rows of the systematic matrix are invertible (MDS; see matrix::systematic)",
+        );
+        let mut data_rows = Vec::new();
+        let mut missing_data = 0;
+        for d in 0..k {
+            if !present(d) {
+                data_rows.extend_from_slice(inverted.row(d));
+                missing_data += 1;
+            }
+        }
+        DecodePlan {
+            data_rows,
+            missing_data,
+        }
+    }
+}

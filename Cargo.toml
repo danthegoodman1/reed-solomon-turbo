@@ -1,0 +1,21 @@
+[package]
+name = "reed-solomon-turbo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "Fast systematic Reed-Solomon erasure coding over GF(2^8), byte-compatible with klauspost/reedsolomon and the Backblaze matrix construction"
+repository = "https://github.com/danthegoodman1/reed-solomon-turbo"
+
+# Zero runtime dependencies, by design.
+[dependencies]
+
+[dev-dependencies]
+rand = "0.9"
+reed-solomon-erasure = "6"
+
+# The exhaustive correctness layers (full 256^3 field sweeps, 10k-pattern
+# erasure sweeps with 50x50 Gaussian inversions) are painfully slow at
+# opt-level 0. Dependencies still build with the dev profile.
+[profile.test]
+opt-level = 2

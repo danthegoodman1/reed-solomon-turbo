@@ -1,0 +1,189 @@
+//! Layer 5 (PLAN.md Testing Strategy): independent contract tests.
+//!
+//! klauspost and reed-solomon-erasure share ancestry, so golden equality
+//! alone could inherit a lineage bug. The independent leg tests the defining
+//! property with no external oracle: encode → erase any ≤ m shards →
+//! reconstruct → exact equality, and verify() accepts. The differential leg
+//! then checks full-codeword equality against reed-solomon-erasure anyway.
+
+mod common;
+
+use common::*;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use reed_solomon_turbo::ReedSolomon;
+
+/// encode → erase ≤ m random shards → reconstruct → exact equality and
+/// verify() == true, over randomized (k, m, len) with a fixed seed.
+#[test]
+#[cfg_attr(miri, ignore)] // bulk randomized sweep; too slow under Miri
+fn contract_roundtrip_randomized() {
+    let mut rng = StdRng::seed_from_u64(0x11D_C0DE);
+    for iter in 0..250 {
+        let k = rng.random_range(1..=48);
+        let m = rng.random_range(1..=48);
+        let len = rng.random_range(1..=96);
+        let e = rng.random_range(0..=m);
+        let erased = random_distinct(&mut rng, k + m, e);
+        contract_case(&mut rng, k, m, len, &erased, &format!("iter {iter}"));
+    }
+}
+
+/// The same contract at the extreme configurations, erasing the maximum
+/// tolerable m shards.
+#[test]
+#[cfg_attr(miri, ignore)] // 256-shard configs; too slow under Miri
+fn contract_edge_configs() {
+    let mut rng = StdRng::seed_from_u64(0x11D_ED6E);
+    for &(k, m) in &[(1usize, 1usize), (1, 255), (255, 1), (128, 128)] {
+        let erased = random_distinct(&mut rng, k + m, m);
+        contract_case(&mut rng, k, m, 64, &erased, &format!("{k}+{m}"));
+    }
+}
+
+fn contract_case(rng: &mut StdRng, k: usize, m: usize, len: usize, erased: &[usize], ctx: &str) {
+    let rs = ReedSolomon::new(k, m).unwrap();
+    let mut codeword = random_shards(rng, k + m, len);
+    rs.encode(&mut codeword).unwrap();
+    assert!(rs.verify(&codeword).unwrap(), "{ctx}: verify after encode");
+
+    let mut shards: Vec<(Vec<u8>, bool)> = codeword.iter().map(|s| (s.clone(), true)).collect();
+    for &e in erased {
+        shards[e].0.fill(0);
+        shards[e].1 = false;
+    }
+    rs.reconstruct(&mut shards).unwrap();
+    for (i, (s, present)) in shards.iter().enumerate() {
+        assert!(*present, "{ctx}: shard {i} flag");
+        assert_eq!(s, &codeword[i], "{ctx}: shard {i}");
+    }
+    let flat: Vec<&[u8]> = shards.iter().map(|(s, _)| s.as_slice()).collect();
+    assert!(rs.verify(&flat).unwrap(), "{ctx}: verify after reconstruct");
+}
+
+/// reconstruct_data restores data only: missing parity keeps flag false and
+/// an untouched buffer. Small enough to run under Miri.
+#[test]
+fn contract_reconstruct_data_only() {
+    let mut rng = StdRng::seed_from_u64(0x11D_DA7A);
+    let (k, m) = (6, 3);
+    let len = if cfg!(miri) { 8 } else { 48 };
+    let rs = ReedSolomon::new(k, m).unwrap();
+    let mut codeword = random_shards(&mut rng, k + m, len);
+    rs.encode(&mut codeword).unwrap();
+
+    let mut shards: Vec<(Vec<u8>, bool)> = codeword.iter().map(|s| (s.clone(), true)).collect();
+    for &e in &[1usize, 4, 7] {
+        shards[e].0.fill(0x5C);
+        shards[e].1 = false;
+    }
+    rs.reconstruct_data(&mut shards).unwrap();
+    for i in 0..k {
+        assert!(shards[i].1, "data {i} flag");
+        assert_eq!(shards[i].0, codeword[i], "data {i}");
+    }
+    // Missing parity: untouched buffer, still flagged missing.
+    assert!(!shards[7].1);
+    assert_eq!(shards[7].0, vec![0x5C; len]);
+    // Present parity untouched.
+    assert!(shards[6].1 && shards[8].1);
+    assert_eq!(shards[6].0, codeword[6]);
+    assert_eq!(shards[8].0, codeword[8]);
+
+    // A follow-up full reconstruct regenerates the parity too.
+    rs.reconstruct(&mut shards).unwrap();
+    assert!(shards[7].1);
+    assert_eq!(shards[7].0, codeword[7]);
+}
+
+/// Differential + reconstruct roundtrip at a long, aperiodic length.
+///
+/// The position-encoded `fill_byte` data is periodic with period 256 (bytes
+/// at positions j and j+256 are always equal) and the other random-data legs
+/// stay short, so this closes that positional-aliasing blind spot: seeded
+/// random data at len 1237 (>= 1100, not a multiple of 256, and crossing the
+/// 1024-byte verify chunk) at 10+4.
+#[test]
+#[cfg_attr(miri, ignore)] // external dependency + long shards; native-only
+fn differential_long_aperiodic_vs_rse() {
+    let (k, m, len) = (10usize, 4usize, 1237usize);
+    let mut rng = StdRng::seed_from_u64(0x11D_1237);
+    let rs = ReedSolomon::new(k, m).unwrap();
+    let rse = reed_solomon_erasure::galois_8::ReedSolomon::new(k, m).unwrap();
+
+    let data = random_shards(&mut rng, k, len);
+    let mut ours: Vec<Vec<u8>> = data
+        .iter()
+        .cloned()
+        .chain((0..m).map(|_| vec![0u8; len]))
+        .collect();
+    let mut theirs = ours.clone();
+    rs.encode(&mut ours).unwrap();
+    rse.encode(&mut theirs).unwrap();
+    assert_eq!(ours, theirs, "codeword differs from reed-solomon-erasure");
+    assert!(rse.verify(&ours).unwrap(), "rse rejects our codeword");
+    assert!(rs.verify(&theirs).unwrap(), "we reject rse's codeword");
+
+    // Turbo reconstruct roundtrip on the same codeword: erase the maximum
+    // m = 4 shards (two data, two parity).
+    let mut shards: Vec<(Vec<u8>, bool)> = ours.iter().map(|s| (s.clone(), true)).collect();
+    for &e in &[0usize, 7, 10, 13] {
+        shards[e].0.fill(0);
+        shards[e].1 = false;
+    }
+    rs.reconstruct(&mut shards).unwrap();
+    for (i, (s, present)) in shards.iter().enumerate() {
+        assert!(*present, "shard {i} flag");
+        assert_eq!(s, &ours[i], "shard {i} differs after reconstruct");
+    }
+    let flat: Vec<&[u8]> = shards.iter().map(|(s, _)| s.as_slice()).collect();
+    assert!(rs.verify(&flat).unwrap(), "verify after reconstruct");
+}
+
+/// Differential leg: byte-identical full codewords vs reed-solomon-erasure
+/// on seeded random inputs, plus mutual verify() acceptance.
+#[test]
+#[cfg_attr(miri, ignore)] // external dependency + bulk sweep; native-only
+fn differential_vs_reed_solomon_erasure() {
+    fn check(rng: &mut StdRng, k: usize, m: usize, len: usize) {
+        let ours_codec = ReedSolomon::new(k, m).unwrap();
+        let theirs_codec = reed_solomon_erasure::galois_8::ReedSolomon::new(k, m).unwrap();
+        let data = random_shards(rng, k, len);
+        let mut ours: Vec<Vec<u8>> = data
+            .iter()
+            .cloned()
+            .chain((0..m).map(|_| vec![0u8; len]))
+            .collect();
+        let mut theirs = ours.clone();
+        ours_codec.encode(&mut ours).unwrap();
+        theirs_codec.encode(&mut theirs).unwrap();
+        assert_eq!(ours, theirs, "{k}+{m} len={len}: codeword differs");
+        assert!(
+            theirs_codec.verify(&ours).unwrap(),
+            "{k}+{m}: rse rejects our codeword"
+        );
+        assert!(
+            ours_codec.verify(&theirs).unwrap(),
+            "{k}+{m}: we reject rse's codeword"
+        );
+    }
+
+    let mut rng = StdRng::seed_from_u64(0x11D_D1FF);
+    for _ in 0..200 {
+        let k = rng.random_range(1..=32);
+        let m = rng.random_range(1..=32);
+        let len = rng.random_range(1..=64);
+        check(&mut rng, k, m, len);
+    }
+    for &(k, m) in &[
+        (1usize, 1usize),
+        (1, 255),
+        (255, 1),
+        (128, 128),
+        (10, 30),
+        (50, 20),
+    ] {
+        check(&mut rng, k, m, 64);
+        check(&mut rng, k, m, 67);
+    }
+}
