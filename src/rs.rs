@@ -1,11 +1,14 @@
 //! The public `ReedSolomon` codec: systematic encode, verify, and
-//! reconstruct, all routed through the shared [`Kernel`] row operation.
+//! reconstruct, all routed through the shared kernel row operation
+//! ([`KernelKind::mul_add_rows`]).
+#![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use crate::kernel::{Kernel, ScalarKernel};
+use crate::gf;
+use crate::kernels::{KernelKind, RowVec};
 use crate::matrix::{self, Matrix};
 
 /// Maximum total shard count (data + parity) representable in GF(2^8).
@@ -69,12 +72,18 @@ type PresentSet = [u64; 4];
 /// Cached result of inverting the decode submatrix for one erasure pattern.
 #[derive(Debug)]
 struct DecodePlan {
-    /// Row-major kernel coefficient block: one row of `data` coefficients
-    /// per missing data shard (ascending shard order). Applied to the first
-    /// k present shards (ascending), it reproduces the missing data shards.
-    data_rows: Vec<u8>,
-    /// Number of rows in `data_rows`.
+    /// Row-major kernel coefficient block over the first `data` present
+    /// shards (ascending): one row per missing data shard (ascending shard
+    /// order), then one row per missing parity shard (ascending). A single
+    /// kernel application of this block onto the present shards reproduces
+    /// every missing shard — missing parity is expressed directly over the
+    /// present shards (parity row × inverted decode matrix), so
+    /// reconstruction never needs a second pass over the data.
+    rows: Vec<u8>,
+    /// Number of leading rows that regenerate missing data shards.
     missing_data: usize,
+    /// Number of trailing rows that regenerate missing parity shards.
+    missing_parity: usize,
 }
 
 /// A systematic Reed-Solomon erasure codec over GF(2^8) for `data` + `parity`
@@ -98,7 +107,9 @@ pub struct ReedSolomon {
     /// The `(data+parity) × data` systematic encoding matrix; top `data` rows
     /// are the identity, bottom `parity` rows generate parity.
     matrix: Matrix,
-    kernel: ScalarKernel,
+    /// SIMD level selected at construction; invariant: `kernel.supported()`
+    /// was verified before it was stored (this makes the dispatch sound).
+    kernel: KernelKind,
     /// Erasure-pattern inversion cache; see [`DecodePlan`].
     plans: RwLock<HashMap<PresentSet, Arc<DecodePlan>>>,
 }
@@ -106,10 +117,49 @@ pub struct ReedSolomon {
 impl ReedSolomon {
     /// Creates a codec for `data` data shards plus `parity` parity shards.
     ///
+    /// The fastest SIMD kernel supported by the running CPU is selected here,
+    /// once (AVX-512+GFNI, AVX2+GFNI, AVX2, SSSE3, or scalar on x86-64;
+    /// scalar elsewhere until later ports land).
+    ///
+    /// As a testing knob, the `RS_TURBO_FORCE` environment variable (values:
+    /// `scalar`, `ssse3`, `avx2`, `gfni`, `avx512`) forces the selection.
+    /// It is read at construction only and is not part of the stable API
+    /// surface beyond that testing purpose.
+    ///
     /// # Errors
     /// [`Error::InvalidShardCounts`] unless `data >= 1`, `parity >= 1`, and
     /// `data + parity <= 256`.
+    ///
+    /// # Panics
+    /// If `RS_TURBO_FORCE` is set to an unrecognized value or requests a
+    /// level the running CPU does not support.
     pub fn new(data: usize, parity: usize) -> Result<Self, Error> {
+        Self::with_kernel(data, parity, KernelKind::select())
+    }
+
+    /// Testing hook: like [`new`](Self::new) but with the kernel level fixed
+    /// programmatically, so test suites can exercise every level without
+    /// racing on the `RS_TURBO_FORCE` environment variable. Hidden because
+    /// [`KernelKind`] is not a stable API.
+    ///
+    /// # Errors
+    /// As [`new`](Self::new).
+    ///
+    /// # Panics
+    /// If `kernel` is not supported by the running CPU (callers are expected
+    /// to check `KernelKind::supported()` first and skip).
+    #[doc(hidden)]
+    pub fn new_with_kernel(data: usize, parity: usize, kernel: KernelKind) -> Result<Self, Error> {
+        assert!(
+            kernel.supported(),
+            "kernel {kernel:?} is not supported by this CPU"
+        );
+        Self::with_kernel(data, parity, kernel)
+    }
+
+    /// Shared constructor; `kernel` must already be verified as supported
+    /// (see the field invariant).
+    fn with_kernel(data: usize, parity: usize, kernel: KernelKind) -> Result<Self, Error> {
         let total = match data.checked_add(parity) {
             Some(t) if t <= MAX_TOTAL => t,
             _ => return Err(Error::InvalidShardCounts),
@@ -123,9 +173,35 @@ impl ReedSolomon {
             data_shards: data,
             parity_shards: parity,
             matrix,
-            kernel: ScalarKernel,
+            kernel,
             plans: RwLock::new(HashMap::new()),
         })
+    }
+
+    /// Testing hook: the kernel level this codec selected at construction.
+    #[doc(hidden)]
+    pub fn kernel_kind(&self) -> KernelKind {
+        self.kernel
+    }
+
+    /// Testing hook: direct access to this codec's kernel row operation
+    /// (`outputs[o] = [accumulate base ^] XOR_i coeffs[o*I+i]·inputs[i]`),
+    /// used by the layer-2 per-level exhaustive suites. Safe: the kernel
+    /// level was verified supported when this codec was built, and the call
+    /// panics (never anything worse) unless every row shares one length,
+    /// `coeffs.len() == outputs.len() * inputs.len()`, and `outputs` and
+    /// `inputs` each contain at most 256 rows (the kernels' fixed
+    /// pointer-table capacity).
+    #[doc(hidden)]
+    pub fn raw_mul_add_rows(
+        &self,
+        outputs: &mut [&mut [u8]],
+        inputs: &[&[u8]],
+        coeffs: &[u8],
+        accumulate: bool,
+    ) {
+        self.kernel
+            .mul_add_rows(outputs, inputs, coeffs, accumulate);
     }
 
     /// Number of data shards this codec was configured with.
@@ -158,15 +234,16 @@ impl ReedSolomon {
             return Err(Error::WrongShardCount);
         }
         let (data, parity) = shards.split_at_mut(k);
-        let mut inputs: [&[u8]; MAX_TOTAL] = [EMPTY; MAX_TOTAL];
-        for (slot, s) in inputs.iter_mut().zip(data.iter_mut()) {
-            *slot = AsMut::as_mut(s);
+        let mut inputs: RowVec<&[u8]> = RowVec::new();
+        for s in data.iter_mut() {
+            inputs.push(AsMut::as_mut(s));
         }
-        let mut outputs: [&mut [u8]; MAX_TOTAL] = core::array::from_fn(|_| Default::default());
-        for (slot, s) in outputs.iter_mut().zip(parity.iter_mut()) {
-            *slot = AsMut::as_mut(s);
+        let mut outputs: RowVec<&mut [u8]> = RowVec::new();
+        for s in parity.iter_mut() {
+            outputs.push(AsMut::as_mut(s));
         }
-        self.encode_refs(&inputs[..k], &mut outputs[..m])
+        debug_assert!(inputs.as_slice().len() == k && outputs.as_slice().len() == m);
+        self.encode_refs(inputs.as_slice(), outputs.as_mut_slice())
     }
 
     /// [`encode`](Self::encode) with data and parity in separate borrows:
@@ -214,11 +291,11 @@ impl ReedSolomon {
         if shards.len() != k + m {
             return Err(Error::WrongShardCount);
         }
-        let mut refs: [&[u8]; MAX_TOTAL] = [EMPTY; MAX_TOTAL];
-        for (slot, s) in refs.iter_mut().zip(shards) {
-            *slot = s.as_ref();
+        let mut refs: RowVec<&[u8]> = RowVec::new();
+        for s in shards {
+            refs.push(s.as_ref());
         }
-        let refs = &refs[..k + m];
+        let refs = refs.as_slice();
         let len = refs[0].len();
         if refs.iter().any(|s| s.len() != len) {
             return Err(Error::ShardLengthMismatch);
@@ -317,60 +394,41 @@ impl ReedSolomon {
             return Err(Error::NotEnoughShards);
         }
 
-        // Stage 1: rebuild the missing data shards from the first k present
-        // shards, using the cached inverted decode matrix for this pattern.
-        if missing_data > 0 {
-            let plan = self.decode_plan(key);
-            debug_assert_eq!(plan.missing_data, missing_data);
-            let mut inputs: [&[u8]; MAX_TOTAL] = [EMPTY; MAX_TOTAL];
-            let mut outputs: [&mut [u8]; MAX_TOTAL] = core::array::from_fn(|_| Default::default());
-            let (mut n_in, mut n_out) = (0, 0);
-            for (idx, (buf, ok)) in shards.iter_mut().enumerate() {
-                if *ok {
-                    if n_in < k {
-                        inputs[n_in] = T::as_ref(buf);
-                        n_in += 1;
-                    }
-                } else if idx < k {
-                    // Plan rows and outputs are both in ascending shard
-                    // order, so row j of the plan targets outputs[j].
-                    outputs[n_out] = T::as_mut(buf);
-                    n_out += 1;
+        // Every missing shard — data and parity alike — is a fixed linear
+        // combination of the first k present shards, and the cached plan
+        // holds all those coefficient rows as one contiguous block (data
+        // rows first, then parity rows; both ascending). One kernel call
+        // regenerates everything: no second pass over the data for parity.
+        let plan = self.decode_plan(key);
+        debug_assert_eq!(plan.missing_data, missing_data);
+        debug_assert_eq!(plan.missing_parity, missing_parity);
+        let rows = if data_only {
+            &plan.rows[..missing_data * k]
+        } else {
+            &plan.rows[..]
+        };
+        let mut inputs: RowVec<&[u8]> = RowVec::new();
+        let mut outputs: RowVec<&mut [u8]> = RowVec::new();
+        for (idx, (buf, ok)) in shards.iter_mut().enumerate() {
+            if *ok {
+                if inputs.as_slice().len() < k {
+                    inputs.push(T::as_ref(buf));
                 }
-            }
-            debug_assert!(n_in == k && n_out == missing_data);
-            self.kernel
-                .mul_add_rows(&mut outputs[..n_out], &inputs[..k], &plan.data_rows, false);
-            for (_, ok) in shards[..k].iter_mut() {
-                *ok = true;
+            } else if idx < k || !data_only {
+                // Plan rows and outputs share the same ascending shard
+                // order (all missing data indices precede all missing
+                // parity indices), so row j of the block targets
+                // outputs[j].
+                outputs.push(T::as_mut(buf));
             }
         }
-
-        // Stage 2: re-encode any missing parity shards from the (now
-        // complete) data shards, one encoding-matrix row per output.
+        debug_assert!(inputs.as_slice().len() == k && outputs.as_slice().len() * k == rows.len());
+        self.kernel
+            .mul_add_rows(outputs.as_mut_slice(), inputs.as_slice(), rows, false);
+        for (_, ok) in shards[..k].iter_mut() {
+            *ok = true;
+        }
         if !data_only {
-            let mut inputs: [&[u8]; MAX_TOTAL] = [EMPTY; MAX_TOTAL];
-            let mut outputs: [&mut [u8]; MAX_TOTAL] = core::array::from_fn(|_| Default::default());
-            let mut rows: [usize; MAX_TOTAL] = [0; MAX_TOTAL];
-            let mut n_out = 0;
-            for (idx, (buf, ok)) in shards.iter_mut().enumerate() {
-                if idx < k {
-                    debug_assert!(*ok);
-                    inputs[idx] = T::as_ref(buf);
-                } else if !*ok {
-                    outputs[n_out] = T::as_mut(buf);
-                    rows[n_out] = idx;
-                    n_out += 1;
-                }
-            }
-            for o in 0..n_out {
-                self.kernel.mul_add_rows(
-                    &mut outputs[o..o + 1],
-                    &inputs[..k],
-                    self.matrix.row(rows[o]),
-                    false,
-                );
-            }
             for (_, ok) in shards[k..].iter_mut() {
                 *ok = true;
             }
@@ -417,17 +475,35 @@ impl ReedSolomon {
         let inverted = sub.invert().expect(
             "any k rows of the systematic matrix are invertible (MDS; see matrix::systematic)",
         );
-        let mut data_rows = Vec::new();
+        let mut rows = Vec::new();
         let mut missing_data = 0;
         for d in 0..k {
             if !present(d) {
-                data_rows.extend_from_slice(inverted.row(d));
+                rows.extend_from_slice(inverted.row(d));
                 missing_data += 1;
             }
         }
+        // Missing parity over the same present shards: parity_p = row_p ×
+        // data = (row_p × sub⁻¹) × chosen_values, so the coefficient row is
+        // the vector-matrix product of the encoding row with the inverse.
+        let mut missing_parity = 0;
+        for p in k..total {
+            if !present(p) {
+                let prow = self.matrix.row(p);
+                for j in 0..k {
+                    let mut acc = 0u8;
+                    for (d, &pc) in prow.iter().enumerate() {
+                        acc ^= gf::mul(pc, inverted.get(d, j));
+                    }
+                    rows.push(acc);
+                }
+                missing_parity += 1;
+            }
+        }
         DecodePlan {
-            data_rows,
+            rows,
             missing_data,
+            missing_parity,
         }
     }
 }

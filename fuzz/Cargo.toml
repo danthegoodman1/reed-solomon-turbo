@@ -1,0 +1,25 @@
+[package]
+name = "reed-solomon-turbo-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+# The differential oracle: pure-Rust default features (no simd-accel), so
+# the reference computation shares no SIMD code with the crate under test.
+reed-solomon-erasure = "6"
+
+[dependencies.reed-solomon-turbo]
+path = ".."
+
+[[bin]]
+name = "differential"
+path = "fuzz_targets/differential.rs"
+test = false
+doc = false
+bench = false

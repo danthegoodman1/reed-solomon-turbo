@@ -3,6 +3,40 @@
 
 use rand::Rng;
 use rand::rngs::StdRng;
+use reed_solomon_turbo::{KernelKind, ReedSolomon};
+
+/// Every kernel level, in escalation order. Suites iterating this must call
+/// [`skip_unsupported`] per level.
+pub const ALL_KERNELS: [KernelKind; 5] = [
+    KernelKind::Scalar,
+    KernelKind::Ssse3,
+    KernelKind::Avx2,
+    KernelKind::Avx2Gfni,
+    KernelKind::Avx512Gfni,
+];
+
+/// True (after printing a skip notice) when the CPU lacks `kind`.
+pub fn skip_unsupported(kind: KernelKind) -> bool {
+    if kind.supported() {
+        false
+    } else {
+        eprintln!("skipping {kind:?}: not supported by this CPU");
+        true
+    }
+}
+
+/// Levels the full end-to-end suites (golden/patterns/contract) run under:
+/// always `Scalar`, plus whatever level `ReedSolomon::new` selects right now
+/// — the best available one, or the `RS_TURBO_FORCE` level when that is set
+/// (which is how the SDE runs steer these suites onto avx512/gfni).
+pub fn suite_levels() -> Vec<KernelKind> {
+    let selected = ReedSolomon::new(2, 1).unwrap().kernel_kind();
+    let mut levels = vec![KernelKind::Scalar];
+    if selected != KernelKind::Scalar {
+        levels.push(selected);
+    }
+    levels
+}
 
 /// Position-encoded fill byte — the same `(shard*31 + pos*7 + 3) % 256`
 /// formula the klauspost golden generator uses, so any swapped, skipped, or

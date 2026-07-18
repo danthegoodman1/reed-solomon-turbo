@@ -33,12 +33,18 @@
 //! # Ok::<(), reed_solomon_turbo::Error>(())
 //! ```
 
-#![forbid(unsafe_code)]
+// `unsafe` is denied crate-wide and re-allowed only inside the SIMD kernel
+// modules (`src/kernels/*`), each of which documents its safety contract.
+// The non-kernel modules additionally carry `#![forbid(unsafe_code)]`.
+#![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 mod gf;
-mod kernel;
+mod kernels;
 mod matrix;
 mod rs;
 
 pub use rs::{Error, ReedSolomon};
+
+#[doc(hidden)]
+pub use kernels::KernelKind;

@@ -3,10 +3,11 @@
 //! Backblaze reference implementation — with every lookup table built by
 //! `const fn` at compile time.
 //!
-//! Besides the scalar EXP/LOG/MUL tables used by this phase, this module also
-//! builds (and the test suite exhaustively certifies) the constant tables the
-//! later SIMD phases consume: the GFNI `gf2p8affineqb` affine operands and the
-//! pshufb/NEON low/high nibble tables.
+//! Besides the scalar EXP/LOG/MUL tables, this module builds (and the test
+//! suite exhaustively certifies) the constant tables the SIMD kernels
+//! consume: the GFNI `gf2p8affineqb` affine operands and the pshufb/NEON
+//! low/high nibble tables.
+#![forbid(unsafe_code)]
 
 /// Low byte of the reduction polynomial 0x11D. When the high bit of a byte is
 /// shifted out during a carry-less multiply, the overflow (x^8) is replaced by
@@ -121,7 +122,7 @@ const fn build_gfni() -> [u64; 256] {
 /// `GFNI_AFFINE[c]` is the 64-bit `gf2p8affineqb` operand computing x -> c·x.
 /// Consumed by the Phase 2 AVX2/AVX-512 GFNI kernels; certified now by the
 /// layer-2 exhaustive tests (scalar emulation of the instruction vs [`MUL`]).
-#[allow(dead_code)] // No scalar consumer; used by later SIMD phases + tests.
+#[allow(dead_code)] // Unused on targets without the SIMD kernels (non-x86_64).
 pub(crate) static GFNI_AFFINE: [u64; 256] = build_gfni();
 
 const fn build_nibbles() -> ([[u8; 16]; 256], [[u8; 16]; 256]) {
@@ -145,11 +146,11 @@ const NIBBLES: ([[u8; 16]; 256], [[u8; 16]; 256]) = build_nibbles();
 /// `MUL_LO[c][n] = c·n` for nibble n < 16. Because the field product is linear
 /// over XOR, `c·x = MUL_LO[c][x & 15] ^ MUL_HI[c][x >> 4]` — the pshufb/NEON
 /// `tbl` kernel identity (each 16-byte row is one shuffle table).
-#[allow(dead_code)] // No scalar consumer; used by later SIMD phases + tests.
+#[allow(dead_code)] // Unused on targets without the SIMD kernels (non-x86_64).
 pub(crate) static MUL_LO: [[u8; 16]; 256] = NIBBLES.0;
 
 /// `MUL_HI[c][n] = c·(n << 4)` for nibble n < 16; see [`MUL_LO`].
-#[allow(dead_code)] // No scalar consumer; used by later SIMD phases + tests.
+#[allow(dead_code)] // Unused on targets without the SIMD kernels (non-x86_64).
 pub(crate) static MUL_HI: [[u8; 16]; 256] = NIBBLES.1;
 
 /// GF(2^8) product via the compile-time table.

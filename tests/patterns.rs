@@ -5,19 +5,30 @@
 //! 50+20. These sweeps exist to catch the classic non-MDS construction bug
 //! class (Plank 2005): a wrong matrix encodes fine but fails on specific
 //! erasure patterns.
+//!
+//! Every sweep runs under each suite kernel level (scalar plus the
+//! selected/`RS_TURBO_FORCE`d SIMD level — natively that is AVX2+GFNI).
 
 mod common;
 
 use common::*;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use reed_solomon_turbo::ReedSolomon;
+use reed_solomon_turbo::{KernelKind, ReedSolomon};
+
+/// Runs `sweep_at` under every suite level (scalar + the selected/forced
+/// SIMD level).
+fn sweep(k: usize, m: usize, len: usize, patterns: &[Vec<usize>]) {
+    for kind in suite_levels() {
+        sweep_at(k, m, len, patterns, kind);
+    }
+}
 
 /// Encodes position-filled shards once, then for each erasure pattern:
 /// clobber the erased shards, reconstruct, require exact codeword equality,
 /// present flags set, and verify() == true.
-fn sweep(k: usize, m: usize, len: usize, patterns: &[Vec<usize>]) {
-    let rs = ReedSolomon::new(k, m).unwrap();
+fn sweep_at(k: usize, m: usize, len: usize, patterns: &[Vec<usize>], kind: KernelKind) {
+    let rs = ReedSolomon::new_with_kernel(k, m, kind).unwrap();
     let total = k + m;
     let mut pristine: Vec<Vec<u8>> = (0..total)
         .map(|s| {
@@ -35,13 +46,19 @@ fn sweep(k: usize, m: usize, len: usize, patterns: &[Vec<usize>]) {
         }
         rs.reconstruct(&mut shards).unwrap();
         for (i, (s, present)) in shards.iter().enumerate() {
-            assert!(*present, "{k}+{m} pattern {pattern:?}: shard {i} flag");
-            assert_eq!(s, &pristine[i], "{k}+{m} pattern {pattern:?}: shard {i}");
+            assert!(
+                *present,
+                "{kind:?} {k}+{m} pattern {pattern:?}: shard {i} flag"
+            );
+            assert_eq!(
+                s, &pristine[i],
+                "{kind:?} {k}+{m} pattern {pattern:?}: shard {i}"
+            );
         }
         let flat: Vec<&[u8]> = shards.iter().map(|(s, _)| s.as_slice()).collect();
         assert!(
             rs.verify(&flat).unwrap(),
-            "{k}+{m} pattern {pattern:?}: verify"
+            "{kind:?} {k}+{m} pattern {pattern:?}: verify"
         );
     }
 }

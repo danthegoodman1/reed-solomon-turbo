@@ -7,7 +7,10 @@
 //! and 67, data byte = (shard*31 + byte*7 + 3) % 256, one line per parity
 //! shard: `k+m len=L p<i> <hex>`.
 
-use reed_solomon_turbo::ReedSolomon;
+mod common;
+
+use common::suite_levels;
+use reed_solomon_turbo::{KernelKind, ReedSolomon};
 use std::collections::HashMap;
 
 fn hex_decode(s: &str) -> Vec<u8> {
@@ -17,9 +20,16 @@ fn hex_decode(s: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Byte-identity vs the klauspost goldens under every suite kernel level.
 #[test]
 #[cfg_attr(miri, ignore)] // file I/O + 256-shard configs; native-only
 fn klauspost_golden_byte_identity() {
+    for kind in suite_levels() {
+        klauspost_golden_byte_identity_at(kind);
+    }
+}
+
+fn klauspost_golden_byte_identity_at(kind: KernelKind) {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/klauspost_golden.txt");
     let text = std::fs::read_to_string(path).expect("golden file present");
     let mut encoded: HashMap<(usize, usize, usize), Vec<Vec<u8>>> = HashMap::new();
@@ -39,7 +49,7 @@ fn klauspost_golden_byte_identity() {
         assert_eq!(want.len(), len, "hex length vs len= field");
 
         let shards = encoded.entry((k, m, len)).or_insert_with(|| {
-            let rs = ReedSolomon::new(k, m).unwrap();
+            let rs = ReedSolomon::new_with_kernel(k, m, kind).unwrap();
             let mut shards: Vec<Vec<u8>> = (0..k + m)
                 .map(|s| {
                     (0..len)
@@ -59,7 +69,7 @@ fn klauspost_golden_byte_identity() {
         assert_eq!(
             shards[k + p],
             want,
-            "{k}+{m} len={len} p{p}: parity differs"
+            "{kind:?} {k}+{m} len={len} p{p}: parity differs"
         );
         lines += 1;
     }

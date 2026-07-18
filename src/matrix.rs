@@ -1,5 +1,6 @@
 //! Dense matrices over GF(2^8) and the Backblaze/klauspost systematic
 //! encoding-matrix construction (Vandermonde × inverse of its top square).
+#![forbid(unsafe_code)]
 
 use crate::gf;
 

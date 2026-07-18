@@ -1,10 +1,11 @@
-//! Layer 3 (PLAN.md Testing Strategy): scalar kernel routing.
+//! Layer 3 (PLAN.md Testing Strategy): kernel routing, per level.
 //!
 //! Byte positions are independent in matrix Reed-Solomon, so loop
 //! correctness reduces to routing: every shard length 0..=512 is
 //! round-tripped with position-encoded data (any swapped/skipped/duplicated
 //! position is visible) and guard canaries around every shard (any
-//! out-of-bounds write is visible).
+//! out-of-bounds write is visible) — under every kernel level this CPU
+//! supports (unsupported levels are skipped with a notice).
 
 mod common;
 
@@ -81,22 +82,52 @@ fn roundtrip_len(rs: &ReedSolomon, len: usize) {
     );
 }
 
-/// Layer 3: every shard length 0..=512 at 4+2 — covers every scalar
-/// main/tail loop combination with margin over future SIMD unroll widths.
+/// Layer 3: every shard length 0..=512 at 4+2, per available kernel level —
+/// covers every main/mid/tail loop combination of every level with margin
+/// over the widest unroll (128 bytes).
 #[test]
 #[cfg_attr(miri, ignore)] // 513 lengths; Miri runs the reduced variant below
 fn all_lengths_0_to_512_4p2() {
-    let rs = ReedSolomon::new(4, 2).unwrap();
-    for len in 0..=512 {
-        roundtrip_len(&rs, len);
+    for kind in ALL_KERNELS {
+        if skip_unsupported(kind) {
+            continue;
+        }
+        let rs = ReedSolomon::new_with_kernel(4, 2, kind).unwrap();
+        for len in 0..=512 {
+            roundtrip_len(&rs, len);
+        }
     }
 }
 
-/// Miri-visible reduced routing round-trip (also runs natively).
+/// Miri-visible reduced routing round-trip (also runs natively; under Miri
+/// only the scalar level is supported and runs).
 #[test]
 fn reduced_lengths_4p2() {
-    let rs = ReedSolomon::new(4, 2).unwrap();
-    for len in [0, 1, 5, 16] {
-        roundtrip_len(&rs, len);
+    for kind in ALL_KERNELS {
+        if skip_unsupported(kind) {
+            continue;
+        }
+        let rs = ReedSolomon::new_with_kernel(4, 2, kind).unwrap();
+        for len in [0, 1, 5, 16] {
+            roundtrip_len(&rs, len);
+        }
+    }
+}
+
+/// Guarded canary at a large configuration (reviewer nit): 50+20 at len
+/// 4096 and the odd tail length 4097, per available level — big tiles
+/// (10-output passes over 50 dynamic inputs) with out-of-bounds writes made
+/// visible by the canaries.
+#[test]
+#[cfg_attr(miri, ignore)] // large config; Miri covers guards via the reduced test
+fn guarded_canary_large_config_50p20() {
+    for kind in ALL_KERNELS {
+        if skip_unsupported(kind) {
+            continue;
+        }
+        let rs = ReedSolomon::new_with_kernel(50, 20, kind).unwrap();
+        for len in [4096, 4097] {
+            roundtrip_len(&rs, len);
+        }
     }
 }
