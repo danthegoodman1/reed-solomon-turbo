@@ -5,14 +5,17 @@ use rand::Rng;
 use rand::rngs::StdRng;
 use reed_solomon_turbo::{KernelKind, ReedSolomon};
 
-/// Every kernel level, in escalation order. Suites iterating this must call
+/// Every kernel level, in escalation order per architecture (scalar, then
+/// the x86-64 levels, then aarch64 NEON — cross-architecture levels report
+/// unsupported and get skipped). Suites iterating this must call
 /// [`skip_unsupported`] per level.
-pub const ALL_KERNELS: [KernelKind; 5] = [
+pub const ALL_KERNELS: [KernelKind; 6] = [
     KernelKind::Scalar,
     KernelKind::Ssse3,
     KernelKind::Avx2,
     KernelKind::Avx2Gfni,
     KernelKind::Avx512Gfni,
+    KernelKind::Neon,
 ];
 
 /// True (after printing a skip notice) when the CPU lacks `kind`.
@@ -28,7 +31,8 @@ pub fn skip_unsupported(kind: KernelKind) -> bool {
 /// Levels the full end-to-end suites (golden/patterns/contract) run under:
 /// always `Scalar`, plus whatever level `ReedSolomon::new` selects right now
 /// — the best available one, or the `RS_TURBO_FORCE` level when that is set
-/// (which is how the SDE runs steer these suites onto avx512/gfni).
+/// (which is how the SDE runs steer these suites onto avx512/gfni and the
+/// QEMU aarch64 runs onto neon).
 pub fn suite_levels() -> Vec<KernelKind> {
     let selected = ReedSolomon::new(2, 1).unwrap().kernel_kind();
     let mut levels = vec![KernelKind::Scalar];

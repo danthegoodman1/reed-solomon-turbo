@@ -375,9 +375,9 @@ fn raw_mul_add_rows_rejects_over_max_rows() {
 }
 
 /// Selection sanity: `new` picks a supported level; when `RS_TURBO_FORCE`
-/// is set in the environment (read-only here — the SDE runs set it for the
-/// whole process) the selected level matches it; `new_with_kernel` panics
-/// for an unsupported level.
+/// is set in the environment (read-only here — the SDE and QEMU runs set it
+/// for the whole process) the selected level matches it; `new_with_kernel`
+/// panics for an unsupported level.
 #[test]
 fn kernel_selection_and_force_env() {
     let selected = ReedSolomon::new(4, 2).unwrap().kernel_kind();
@@ -388,6 +388,7 @@ fn kernel_selection_and_force_env() {
         Ok("avx2") => assert_eq!(selected, KernelKind::Avx2),
         Ok("gfni") => assert_eq!(selected, KernelKind::Avx2Gfni),
         Ok("avx512") => assert_eq!(selected, KernelKind::Avx512Gfni),
+        Ok("neon") => assert_eq!(selected, KernelKind::Neon),
         Ok(other) => panic!("unexpected RS_TURBO_FORCE value {other:?} reached the tests"),
         Err(_) => {
             // No force: the choice must be the best of the available set.

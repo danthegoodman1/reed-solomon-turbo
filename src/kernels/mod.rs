@@ -20,6 +20,8 @@ mod avx2;
 mod avx2_gfni;
 #[cfg(target_arch = "x86_64")]
 mod avx512_gfni;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 #[cfg(target_arch = "x86_64")]
 mod ssse3;
 
@@ -47,6 +49,8 @@ pub enum KernelKind {
     /// 512-bit `gf2p8affineqb` kernel with AVX-512BW masked tails
     /// (x86-64, AVX-512F+AVX-512BW+GFNI).
     Avx512Gfni,
+    /// 128-bit `vqtbl1q_u8` low/high-nibble kernel (aarch64 NEON).
+    Neon,
 }
 
 impl KernelKind {
@@ -55,9 +59,15 @@ impl KernelKind {
 
     /// Whether this level can run on the current CPU.
     ///
-    /// Always true for `Scalar`. Under Miri the detection macros are
-    /// unavailable, so every SIMD level reports unsupported and construction
-    /// falls back to `Scalar`.
+    /// Always true for `Scalar`. On aarch64, `Neon` needs no runtime
+    /// detection: NEON (AdvSIMD) is part of the architectural baseline of
+    /// every supported aarch64 target (`aarch64-unknown-linux-{gnu,musl}`,
+    /// `aarch64-apple-darwin`); the compile-time feature check is a
+    /// defensive guard for hypothetical no-NEON aarch64 targets (see
+    /// `neon.rs`). Under Miri the detection macros are unavailable and the
+    /// SIMD kernels cannot run, so every SIMD level reports unsupported and
+    /// construction falls back to `Scalar`. Cross-architecture levels
+    /// always report unsupported.
     pub fn supported(self) -> bool {
         match self {
             KernelKind::Scalar => true,
@@ -76,18 +86,26 @@ impl KernelKind {
                     && std::arch::is_x86_feature_detected!("avx512bw")
                     && std::arch::is_x86_feature_detected!("gfni")
             }
-            #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            KernelKind::Neon => cfg!(target_feature = "neon"),
+            // Levels of other architectures, and every SIMD level under
+            // Miri. (At least one enum variant always lands here — the
+            // x86-64 and aarch64 arms are never compiled in together — so
+            // this arm is reachable in every configuration.)
             _ => false,
         }
     }
 
-    /// The best level available on this CPU.
+    /// The best level available on this CPU. The candidate list is in
+    /// escalation order per architecture; cross-architecture entries report
+    /// unsupported and are skipped, so one list serves every target.
     pub(crate) fn best() -> Self {
         for kind in [
             KernelKind::Avx512Gfni,
             KernelKind::Avx2Gfni,
             KernelKind::Avx2,
             KernelKind::Ssse3,
+            KernelKind::Neon,
         ] {
             if kind.supported() {
                 return kind;
@@ -97,6 +115,9 @@ impl KernelKind {
     }
 
     /// Maps a `RS_TURBO_FORCE` value to a level; panics on unknown values.
+    /// (Forcing a level the running CPU cannot execute — e.g. `neon` on
+    /// x86-64, or `avx512` on a non-AVX-512 part — panics in
+    /// [`select`](Self::select) via the `supported()` assertion.)
     fn from_force(value: &str) -> Self {
         match value {
             "scalar" => KernelKind::Scalar,
@@ -104,9 +125,10 @@ impl KernelKind {
             "avx2" => KernelKind::Avx2,
             "gfni" => KernelKind::Avx2Gfni,
             "avx512" => KernelKind::Avx512Gfni,
+            "neon" => KernelKind::Neon,
             other => panic!(
                 "RS_TURBO_FORCE={other:?} is not a recognized kernel level \
-                 (expected one of: scalar, ssse3, avx2, gfni, avx512)"
+                 (expected one of: scalar, ssse3, avx2, gfni, avx512, neon)"
             ),
         }
     }
@@ -178,7 +200,9 @@ impl KernelKind {
              output rows"
         );
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = total_ws; // only the AVX2+GFNI level has a store heuristic
+        let _ = total_ws; // store-flavor heuristics are x86-only: aarch64
+        // has no non-temporal stores, so the NEON level ignores the hint
+        // (documented in neon.rs).
         match self {
             KernelKind::Scalar => scalar::mul_add_rows(outputs, inputs, coeffs, accumulate),
             // SAFETY (each arm): `self` came from a codec, so `supported()`
@@ -198,8 +222,13 @@ impl KernelKind {
             KernelKind::Avx512Gfni => unsafe {
                 avx512_gfni::mul_add_rows(outputs, inputs, coeffs, accumulate)
             },
-            #[cfg(not(target_arch = "x86_64"))]
-            _ => unreachable!("SIMD kernels are not built for this target"),
+            #[cfg(target_arch = "aarch64")]
+            KernelKind::Neon => unsafe { neon::mul_add_rows(outputs, inputs, coeffs, accumulate) },
+            // Cross-architecture levels: a codec can only store a level that
+            // passed `supported()` on this CPU, so this arm never executes.
+            // (It is a reachable *pattern* in every configuration — the
+            // x86-64 and aarch64 arms are never compiled in together.)
+            _ => unreachable!("kernel level not supported on this target"),
         }
     }
 }
@@ -210,7 +239,7 @@ impl KernelKind {
 /// The [`MAX_ROWS`] bounds are load-bearing: the SIMD entries gather row
 /// pointers into `MAX_ROWS`-sized stack tables, so an over-long row list
 /// must never get past this point.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn assert_shapes(outputs: &[&mut [u8]], inputs: &[&[u8]], coeffs: &[u8]) -> usize {
     assert!(
         outputs.len() <= MAX_ROWS && inputs.len() <= MAX_ROWS,
@@ -231,7 +260,7 @@ pub(crate) fn assert_shapes(outputs: &[&mut [u8]], inputs: &[&[u8]], coeffs: &[u
 
 /// Runs the scalar kernel over the byte range `from..` of every row — the
 /// shared arbitrary-length tail behind the vector main loops.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn scalar_tail(
     outputs: &mut [&mut [u8]],
     inputs: &[&[u8]],
@@ -245,7 +274,7 @@ pub(crate) fn scalar_tail(
 
 /// Runs the scalar kernel over the byte range `from..to` of every row (the
 /// vector kernels' head/tail escape hatch for unaligned or short spans).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn scalar_range(
     outputs: &mut [&mut [u8]],
     inputs: &[&[u8]],
@@ -316,6 +345,7 @@ mod tests {
         assert_eq!(KernelKind::from_force("avx2"), KernelKind::Avx2);
         assert_eq!(KernelKind::from_force("gfni"), KernelKind::Avx2Gfni);
         assert_eq!(KernelKind::from_force("avx512"), KernelKind::Avx512Gfni);
+        assert_eq!(KernelKind::from_force("neon"), KernelKind::Neon);
     }
 
     #[test]

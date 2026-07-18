@@ -41,7 +41,7 @@
 // - the SIMD kernel modules (`src/kernels/*`): raw-pointer vector loops
 //   whose contract is "stay within slice bounds validated by safe
 //   callers"; certified by the exhaustive/routing suites, Miri (scalar),
-//   SDE (AVX-512), and fuzz+ASan;
+//   SDE (AVX-512), QEMU (aarch64/NEON), and fuzz+ASan;
 // - the threading module (`src/par.rs`): lifetime-erased job/closure
 //   pointers plus a completion protocol over disjoint byte-range chunks
 //   (submitting calls never return before every chunk finished);

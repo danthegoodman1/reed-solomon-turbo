@@ -140,10 +140,12 @@ impl ReedSolomon {
     ///
     /// The fastest SIMD kernel supported by the running CPU is selected here,
     /// once (AVX-512+GFNI, AVX2+GFNI, AVX2, SSSE3, or scalar on x86-64;
-    /// scalar elsewhere until later ports land).
+    /// NEON — the aarch64 baseline, so effectively always — or scalar on
+    /// aarch64; scalar elsewhere).
     ///
     /// As a testing knob, the `RS_TURBO_FORCE` environment variable (values:
-    /// `scalar`, `ssse3`, `avx2`, `gfni`, `avx512`) forces the selection.
+    /// `scalar`, `ssse3`, `avx2`, `gfni`, `avx512`, `neon`) forces the
+    /// selection.
     /// It is read at construction only and is not part of the stable API
     /// surface beyond that testing purpose.
     ///

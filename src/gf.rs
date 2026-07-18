@@ -146,11 +146,11 @@ const NIBBLES: ([[u8; 16]; 256], [[u8; 16]; 256]) = build_nibbles();
 /// `MUL_LO[c][n] = c·n` for nibble n < 16. Because the field product is linear
 /// over XOR, `c·x = MUL_LO[c][x & 15] ^ MUL_HI[c][x >> 4]` — the pshufb/NEON
 /// `tbl` kernel identity (each 16-byte row is one shuffle table).
-#[allow(dead_code)] // Unused on targets without the SIMD kernels (non-x86_64).
+#[allow(dead_code)] // Unused on targets without SIMD kernels (neither x86-64 nor aarch64).
 pub(crate) static MUL_LO: [[u8; 16]; 256] = NIBBLES.0;
 
 /// `MUL_HI[c][n] = c·(n << 4)` for nibble n < 16; see [`MUL_LO`].
-#[allow(dead_code)] // Unused on targets without the SIMD kernels (non-x86_64).
+#[allow(dead_code)] // Unused on targets without SIMD kernels (neither x86-64 nor aarch64).
 pub(crate) static MUL_HI: [[u8; 16]; 256] = NIBBLES.1;
 
 /// GF(2^8) product via the compile-time table.
