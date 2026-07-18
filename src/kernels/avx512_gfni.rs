@@ -16,7 +16,11 @@
 //! correctness here is certified bit-exactly by the Intel SDE suite runs
 //! (`scripts/sde-test.sh`), while perf tuning waits for real hardware
 //! (CI/cloud validation per PLAN.md; expected fine: wider vectors, same
-//! instruction family klauspost uses there).
+//! instruction family klauspost uses there). If a non-temporal-store path
+//! is added here, it must base its size threshold on the whole-operation
+//! working-set hint (`KernelKind::mul_add_rows_span`), not this call's
+//! length — under byte-range threading each call is only one chunk (see
+//! the measured rationale in `avx2_gfni.rs`).
 //!
 //! # Safety
 //! All `unsafe` lives in `#[target_feature]` functions over raw pointers.

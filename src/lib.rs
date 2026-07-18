@@ -8,7 +8,10 @@
 //!
 //! Zero runtime dependencies. All methods take `&self` and are thread-safe;
 //! hot paths are allocation-free (the first reconstruction of a previously
-//! unseen erasure pattern memoizes one inverted matrix).
+//! unseen erasure pattern memoizes one inverted matrix). Large operations
+//! are automatically split across threads — byte-identical results at any
+//! thread count, capped via [`ReedSolomon::with_max_threads`]; small
+//! operations always stay on the calling thread.
 //!
 //! ```
 //! use reed_solomon_turbo::ReedSolomon;
@@ -33,15 +36,26 @@
 //! # Ok::<(), reed_solomon_turbo::Error>(())
 //! ```
 
-// `unsafe` is denied crate-wide and re-allowed only inside the SIMD kernel
-// modules (`src/kernels/*`), each of which documents its safety contract.
-// The non-kernel modules additionally carry `#![forbid(unsafe_code)]`.
+// `unsafe` is denied crate-wide and re-allowed only inside two audited
+// islands, each with its own contract class:
+// - the SIMD kernel modules (`src/kernels/*`): raw-pointer vector loops
+//   whose contract is "stay within slice bounds validated by safe
+//   callers"; certified by the exhaustive/routing suites, Miri (scalar),
+//   SDE (AVX-512), and fuzz+ASan;
+// - the threading module (`src/par.rs`): lifetime-erased job/closure
+//   pointers plus a completion protocol over disjoint byte-range chunks
+//   (submitting calls never return before every chunk finished);
+//   certified by Miri (scoped-thread substitute exercising the same
+//   splitter and raw re-slicing) and ThreadSanitizer
+//   (`scripts/tsan-test.sh`).
+// The remaining modules carry `#![forbid(unsafe_code)]`.
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
 mod gf;
 mod kernels;
 mod matrix;
+mod par;
 mod rs;
 
 pub use rs::{Error, ReedSolomon};

@@ -137,13 +137,6 @@ impl KernelKind {
     /// or if either row count exceeds [`MAX_ROWS`] (the SIMD levels size
     /// their pointer tables to that bound; checking here keeps the panic
     /// uniform across every level, scalar included).
-    ///
-    /// Internal invariant making the SIMD dispatch sound: a `KernelKind` is
-    /// only ever stored in a codec after `supported()` returned true
-    /// (`select()` asserts it for the env override, `new_with_kernel`
-    /// asserts it for the programmatic one, `best()` returns only detected
-    /// levels), and every internal caller passes a codec-stored kind.
-    #[allow(unsafe_code)] // the one place kernel levels are invoked
     pub(crate) fn mul_add_rows(
         self,
         outputs: &mut [&mut [u8]],
@@ -151,11 +144,41 @@ impl KernelKind {
         coeffs: &[u8],
         accumulate: bool,
     ) {
+        self.mul_add_rows_span(outputs, inputs, coeffs, accumulate, None);
+    }
+
+    /// [`mul_add_rows`](Self::mul_add_rows) with an explicit working-set
+    /// hint for store-flavor heuristics. `total_ws` is the byte volume
+    /// `(inputs + outputs) × len` of the **whole logical operation** when
+    /// this call covers only one chunk of a byte-range-split parallel
+    /// operation (`None` means "this call is the whole operation").
+    /// Cache-payoff decisions (the AVX2+GFNI non-temporal-store threshold)
+    /// depend on whether the *operation's* working set fits in cache, not
+    /// the chunk's — splitting 16 MB shards across 24 threads must not
+    /// silently fall back to regular stores (measured on the reference
+    /// box; see `avx2_gfni::NT_TOTAL_MIN`).
+    ///
+    /// Internal invariant making the SIMD dispatch sound: a `KernelKind` is
+    /// only ever stored in a codec after `supported()` returned true
+    /// (`select()` asserts it for the env override, `new_with_kernel`
+    /// asserts it for the programmatic one, `best()` returns only detected
+    /// levels), and every internal caller passes a codec-stored kind.
+    #[allow(unsafe_code)] // the one place kernel levels are invoked
+    pub(crate) fn mul_add_rows_span(
+        self,
+        outputs: &mut [&mut [u8]],
+        inputs: &[&[u8]],
+        coeffs: &[u8],
+        accumulate: bool,
+        total_ws: Option<usize>,
+    ) {
         assert!(
             outputs.len() <= MAX_ROWS && inputs.len() <= MAX_ROWS,
             "kernel row operation supports at most {MAX_ROWS} input rows and {MAX_ROWS} \
              output rows"
         );
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = total_ws; // only the AVX2+GFNI level has a store heuristic
         match self {
             KernelKind::Scalar => scalar::mul_add_rows(outputs, inputs, coeffs, accumulate),
             // SAFETY (each arm): `self` came from a codec, so `supported()`
@@ -169,7 +192,7 @@ impl KernelKind {
             KernelKind::Avx2 => unsafe { avx2::mul_add_rows(outputs, inputs, coeffs, accumulate) },
             #[cfg(target_arch = "x86_64")]
             KernelKind::Avx2Gfni => unsafe {
-                avx2_gfni::mul_add_rows(outputs, inputs, coeffs, accumulate)
+                avx2_gfni::mul_add_rows(outputs, inputs, coeffs, accumulate, total_ws)
             },
             #[cfg(target_arch = "x86_64")]
             KernelKind::Avx512Gfni => unsafe {

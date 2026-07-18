@@ -5,11 +5,13 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::gf;
 use crate::kernels::{KernelKind, RowVec};
 use crate::matrix::{self, Matrix};
+use crate::par;
 
 /// Maximum total shard count (data + parity) representable in GF(2^8).
 const MAX_TOTAL: usize = 256;
@@ -100,6 +102,22 @@ struct DecodePlan {
 /// pattern are allocation-free). That inversion cache is unbounded: it keeps
 /// one small entry per distinct erasure pattern seen over the codec's
 /// lifetime (a revised caching strategy is planned for a later phase).
+///
+/// # Threading
+///
+/// Encode, verify, and reconstruct automatically split large operations
+/// across multiple threads: the shard byte range is divided into contiguous
+/// 64-byte-aligned chunks of at least 16 KiB, executed on the calling
+/// thread plus a small process-wide pool of worker threads (created lazily
+/// on the first parallel operation; parked when idle; alive for the rest of
+/// the process). The thread count is derived from the operation's size,
+/// never exceeds [`std::thread::available_parallelism`], and can be capped
+/// with [`with_max_threads`](Self::with_max_threads) (a cap of 1 keeps
+/// every operation on the calling thread and never touches the pool).
+/// Small operations always run serially on the caller — the threshold is
+/// far above hot-cache shard sizes, so small-shard latency is unaffected.
+/// Outputs are byte-identical at every thread count, and concurrent callers
+/// may share one codec while it threads internally.
 #[derive(Debug)]
 pub struct ReedSolomon {
     data_shards: usize,
@@ -110,6 +128,9 @@ pub struct ReedSolomon {
     /// SIMD level selected at construction; invariant: `kernel.supported()`
     /// was verified before it was stored (this makes the dispatch sound).
     kernel: KernelKind,
+    /// Cap on threads per operation, caller included (`usize::MAX` = no
+    /// cap beyond auto sizing); see [`with_max_threads`](Self::with_max_threads).
+    max_threads: usize,
     /// Erasure-pattern inversion cache; see [`DecodePlan`].
     plans: RwLock<HashMap<PresentSet, Arc<DecodePlan>>>,
 }
@@ -174,8 +195,62 @@ impl ReedSolomon {
             parity_shards: parity,
             matrix,
             kernel,
+            max_threads: Self::env_max_threads(),
             plans: RwLock::new(HashMap::new()),
         })
+    }
+
+    /// Environment variable read at construction to preset the thread cap,
+    /// mirroring `RS_TURBO_FORCE`: a testing knob so whole test-suite runs
+    /// can be repeated under forced caps (e.g. `RS_TURBO_THREADS=2`,
+    /// `RS_TURBO_THREADS=24`) without touching test code. Not part of the
+    /// stable API beyond that purpose; an explicit
+    /// [`with_max_threads`](Self::with_max_threads) call overrides it.
+    const THREADS_ENV: &'static str = "RS_TURBO_THREADS";
+
+    /// The construction-time thread cap: `RS_TURBO_THREADS` when set
+    /// (panicking on unparsable values, like `RS_TURBO_FORCE`), else
+    /// uncapped (auto sizing only).
+    fn env_max_threads() -> usize {
+        match std::env::var(Self::THREADS_ENV) {
+            Ok(value) => match value.parse::<usize>() {
+                Ok(n) => n.max(1),
+                Err(_) => panic!(
+                    "{}={value:?} is not a thread count (expected a positive integer)",
+                    Self::THREADS_ENV
+                ),
+            },
+            Err(std::env::VarError::NotPresent) => usize::MAX,
+            Err(std::env::VarError::NotUnicode(raw)) => {
+                panic!("{} has a non-unicode value {raw:?}", Self::THREADS_ENV)
+            }
+        }
+    }
+
+    /// Caps the number of threads an operation on this codec may use,
+    /// **including the calling thread**, and returns the codec.
+    ///
+    /// The cap is exactly that — a cap, not a demand: the codec picks the
+    /// actual thread count per operation from the operation's size, never
+    /// exceeding the cap, [`std::thread::available_parallelism`], or one
+    /// thread per 16 KiB of shard length, and small operations always run
+    /// serially on the caller regardless of the cap. `1` forces every
+    /// operation onto the calling thread (and never starts the worker
+    /// pool); `0` is treated as `1`. The default (no call, and no
+    /// `RS_TURBO_THREADS` environment override) is auto sizing with no
+    /// additional cap.
+    #[must_use]
+    pub fn with_max_threads(mut self, max_threads: usize) -> Self {
+        self.max_threads = max_threads.max(1);
+        self
+    }
+
+    /// Testing hook: the effective thread cap
+    /// ([`with_max_threads`](Self::with_max_threads) or the
+    /// `RS_TURBO_THREADS` preset; `usize::MAX` = uncapped).
+    #[doc(hidden)]
+    pub fn max_threads(&self) -> usize {
+        self.max_threads
     }
 
     /// Testing hook: the kernel level this codec selected at construction.
@@ -271,9 +346,32 @@ impl ReedSolomon {
         }
         // Parity rows k..k+m of the systematic matrix are one contiguous
         // row-major coefficient block — exactly the kernel's shape.
-        self.kernel
-            .mul_add_rows(parity, data, self.matrix.row_block(k, k + m), false);
+        self.dispatch_rows(parity, data, self.matrix.row_block(k, k + m), false);
         Ok(())
+    }
+
+    /// Runs one validated kernel row operation, serially or split across
+    /// threads per the Phase 3 auto-threading plan (see the struct docs).
+    /// Byte-identical results either way (asserted by the layer-6 suite).
+    fn dispatch_rows(
+        &self,
+        outputs: &mut [&mut [u8]],
+        inputs: &[&[u8]],
+        coeffs: &[u8],
+        accumulate: bool,
+    ) {
+        let plan = par::plan(
+            inputs.len(),
+            outputs.len(),
+            outputs[0].len(),
+            self.max_threads,
+        );
+        if plan.threads == 1 {
+            self.kernel
+                .mul_add_rows(outputs, inputs, coeffs, accumulate);
+        } else {
+            par::mul_add_rows_parallel(self.kernel, outputs, inputs, coeffs, accumulate, plan);
+        }
     }
 
     /// Returns `Ok(true)` iff the parity shards are consistent with the data
@@ -303,13 +401,40 @@ impl ReedSolomon {
         if len == 0 {
             return Err(Error::EmptyShards);
         }
+        let mismatch = AtomicBool::new(false);
+        let plan = par::plan(k, m, len, self.max_threads);
+        if plan.threads == 1 {
+            return Ok(self.verify_range(refs, 0, len, &mismatch));
+        }
+        // Byte ranges are verified independently; any range mismatch makes
+        // the whole answer false, and the shared flag lets other workers
+        // bail out early (same short-circuit the serial loop has).
+        par::execute(plan.threads, plan.chunks, &|c| {
+            let (from, to) = par::chunk_range(len, plan.chunks, c);
+            if !self.verify_range(refs, from, to, &mismatch) {
+                mismatch.store(true, Ordering::Relaxed);
+            }
+        });
+        Ok(!mismatch.load(Ordering::Relaxed))
+    }
+
+    /// Serial core of [`verify`](Self::verify) over byte positions
+    /// `[from, to)`: recomputes each parity row through a fixed stack
+    /// buffer and compares. Returns `false` on the first mismatching
+    /// sub-chunk, or as soon as `mismatch` reports another worker already
+    /// found one (the overall answer is already `false` then).
+    fn verify_range(&self, refs: &[&[u8]], from: usize, to: usize, mismatch: &AtomicBool) -> bool {
+        let (k, m) = (self.data_shards, self.parity_shards);
         let mut buf = [0u8; VERIFY_CHUNK];
         let mut chunk_in: [&[u8]; MAX_TOTAL] = [EMPTY; MAX_TOTAL];
         for p in 0..m {
             let row = self.matrix.row(k + p);
-            let mut off = 0;
-            while off < len {
-                let c = VERIFY_CHUNK.min(len - off);
+            let mut off = from;
+            while off < to {
+                if mismatch.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let c = VERIFY_CHUNK.min(to - off);
                 for (slot, s) in chunk_in.iter_mut().zip(&refs[..k]) {
                     *slot = &s[off..off + c];
                 }
@@ -317,12 +442,12 @@ impl ReedSolomon {
                 self.kernel
                     .mul_add_rows(&mut [out], &chunk_in[..k], row, false);
                 if buf[..c] != refs[k + p][off..off + c] {
-                    return Ok(false);
+                    return false;
                 }
                 off += c;
             }
         }
-        Ok(true)
+        true
     }
 
     /// Restores all missing shards (data and parity) in place.
@@ -423,8 +548,7 @@ impl ReedSolomon {
             }
         }
         debug_assert!(inputs.as_slice().len() == k && outputs.as_slice().len() * k == rows.len());
-        self.kernel
-            .mul_add_rows(outputs.as_mut_slice(), inputs.as_slice(), rows, false);
+        self.dispatch_rows(outputs.as_mut_slice(), inputs.as_slice(), rows, false);
         for (_, ok) in shards[..k].iter_mut() {
             *ok = true;
         }

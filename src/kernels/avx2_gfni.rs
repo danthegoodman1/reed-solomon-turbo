@@ -91,6 +91,11 @@ unsafe fn st<const NT: bool>(p: *mut u8, v: __m256i) {
 /// [`super::scalar::mul_add_rows`] (shapes are asserted, so violations
 /// panic — they cannot reach the raw-pointer loops).
 ///
+/// `total_ws`: working-set bytes of the whole logical operation when this
+/// call is one chunk of a byte-range-split parallel operation (see
+/// `KernelKind::mul_add_rows_span`); `None` means this call is the whole
+/// operation. Only the non-temporal-store threshold consumes it.
+///
 /// # Safety
 /// Caller must guarantee the `avx2` and `gfni` CPU features are present
 /// (`KernelKind` construction paths verify this).
@@ -99,6 +104,7 @@ pub(crate) unsafe fn mul_add_rows(
     inputs: &[&[u8]],
     coeffs: &[u8],
     accumulate: bool,
+    total_ws: Option<usize>,
 ) {
     if outputs.is_empty() {
         assert!(coeffs.is_empty(), "coefficients without outputs");
@@ -119,13 +125,26 @@ pub(crate) unsafe fn mul_add_rows(
     // stores, so they are used when every output row shares one
     // misalignment (universally true for parallel allocations): a scalar
     // head then re-aligns all of them at once.
+    //
+    // The threshold compares the *whole operation's* working set (the
+    // `total_ws` hint under byte-range threading), not this call's: whether
+    // streamed outputs would be re-read from cache is a property of the
+    // full operation, and per-chunk working sets fall below NT_TOTAL_MIN
+    // exactly at the sizes where streaming matters most. Measured on the
+    // reference box at 4+2 @ 16 MB, 8 threads × 32 chunks (512 KB chunks,
+    // per-call working set 3 MB < NT_TOTAL_MIN): honoring the full-size
+    // hint keeps NT stores on — encode median 1.32-1.37 ms, reconstruct
+    // 1.39-1.40 ms; letting each chunk re-decide turns NT off and
+    // regresses them to 1.84-1.86 ms (+37%) and 1.77-1.94 ms (+33%) — the
+    // read-for-ownership write traffic saturates DRAM exactly where
+    // threading is supposed to win.
     let k = inputs.len();
     let m = outputs.len();
     let mis = outputs[0].as_ptr().addr() % VW;
     let nt = !accumulate
         && k <= IN_MAJOR_MAX_K
         && m <= KCONST_MAX_M
-        && (k + m).saturating_mul(len) >= NT_TOTAL_MIN
+        && total_ws.unwrap_or_else(|| (k + m).saturating_mul(len)) >= NT_TOTAL_MIN
         && outputs.iter().all(|o| o.as_ptr().addr() % VW == mis);
     let head = if nt { (VW - mis) % VW } else { 0 };
     if head > 0 {
