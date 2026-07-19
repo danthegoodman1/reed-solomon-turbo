@@ -1,1 +1,4 @@
 /target
+# Build artifacts of the nested bench runner under compare/ (its Cargo.lock
+# is kept, like compare/go/go.sum, so the benchmark is reproducible).
+/compare/rust/target

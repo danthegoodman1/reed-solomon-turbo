@@ -1,0 +1,165 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  clippy:
+    strategy:
+      fail-fast: false
+      matrix:
+        # x86_64 + aarch64 cover every architecture cfg branch in the crate.
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+
+  # Force every kernel level the runner CPU supports and run the full suite
+  # under each, so the end-to-end suites (which follow RS_TURBO_FORCE) are
+  # exercised on every level, not just the fastest one this CPU auto-selects.
+  # A level the runner lacks is skipped with a notice rather than failing
+  # (forcing an unsupported level intentionally panics in the crate).
+  forced-levels-x86:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test under each supported x86 level
+        run: |
+          set -euo pipefail
+          declare -A flag=( [scalar]="" [ssse3]="ssse3" [avx2]="avx2" [gfni]="gfni" )
+          for level in scalar ssse3 avx2 gfni; do
+            f="${flag[$level]}"
+            if [ -n "$f" ] && ! grep -qw "$f" /proc/cpuinfo; then
+              echo "::notice::skipping RS_TURBO_FORCE=$level (runner CPU lacks $f; AVX-512+GFNI is covered by the SDE job)"
+              continue
+            fi
+            echo "::group::RS_TURBO_FORCE=$level"
+            RS_TURBO_FORCE="$level" cargo test
+            echo "::endgroup::"
+          done
+
+  forced-levels-arm:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test under each aarch64 level
+        run: |
+          set -euo pipefail
+          for level in scalar neon; do
+            echo "::group::RS_TURBO_FORCE=$level"
+            RS_TURBO_FORCE="$level" cargo test
+            echo "::endgroup::"
+          done
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+      # Verify the library and the public example build on the MSRV (dev-deps
+      # are not pinned to the MSRV, so the test suite is not run here).
+      - run: cargo build --lib --examples
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      # Miri cannot run the SIMD kernels, so the crate falls back to the scalar
+      # path; the heavy exhaustive suites are #[cfg_attr(miri, ignore)]-gated.
+      - run: cargo miri setup
+      - run: cargo miri test
+
+  # AVX-512+GFNI kernel certification under Intel SDE (this runner has no
+  # native AVX-512). Mirrors scripts/sde-test.sh: forces avx512 and gfni.
+  sde:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/sde-test.sh
+
+  # aarch64/NEON kernel certification under a PINNED qemu-user (7.2.0). Mirrors
+  # scripts/qemu-test.sh (forces neon and scalar; skips the scalar-only 256^3
+  # field sweep under emulation) but pins the qemu release instead of "latest".
+  qemu-aarch64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TARGET: aarch64-unknown-linux-musl
+      QEMU_TAG: v7.2.0-1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch pinned qemu-aarch64-static
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fL --retry 3 -o "$HOME/.local/bin/qemu-aarch64-static" \
+            "https://github.com/multiarch/qemu-user-static/releases/download/${QEMU_TAG}/qemu-aarch64-static"
+          chmod +x "$HOME/.local/bin/qemu-aarch64-static"
+          "$HOME/.local/bin/qemu-aarch64-static" --version | head -1
+      - name: Build test binaries (release, ${{ env.TARGET }})
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C linker=rust-lld -C target-feature=+crt-static"
+        run: cargo test --release --target "$TARGET" --tests --no-run
+      - name: Run suite under qemu (forced neon, then scalar)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C linker=rust-lld -C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: /home/runner/.local/bin/qemu-aarch64-static
+        run: |
+          set -euo pipefail
+          for force in neon scalar; do
+            echo "::group::RS_TURBO_FORCE=$force under qemu-aarch64"
+            RS_TURBO_FORCE="$force" cargo test --release --target "$TARGET" --tests -- \
+              --skip associativity_distributivity_exhaustive
+            echo "::endgroup::"
+          done

@@ -264,6 +264,19 @@ impl ReedSolomon {
     /// pool); `0` is treated as `1`. The default (no call, and no
     /// `RS_TURBO_THREADS` environment override) is auto sizing with no
     /// additional cap.
+    ///
+    /// # Sharing a machine across many processes
+    ///
+    /// The default auto-sizing lets a single codec use every core, which is
+    /// exactly right when the codec owns the machine. If instead many
+    /// all-core codec processes run on one box at once — more processes than
+    /// there are cores — then every all-cores thread pool (this one and Go's
+    /// goroutine scheduler alike) is bounded by the total-work-over-cores
+    /// floor, and per-operation latency rises accordingly; that is inherent
+    /// to sharing the cores, not specific to this crate. When you
+    /// oversubscribe deliberately, cap the pool (for example to
+    /// `available_parallelism / n` for `n` concurrent codecs) so each
+    /// process keeps a bounded, predictable slice of the machine.
     #[must_use]
     pub fn with_max_threads(mut self, max_threads: usize) -> Self {
         self.max_threads = max_threads.max(1);

@@ -35,6 +35,39 @@
 //! }
 //! # Ok::<(), reed_solomon_turbo::Error>(())
 //! ```
+//!
+//! # Performance
+//!
+//! On the reference machine (Arrow Lake, 24 cores, AVX2+GFNI, no AVX-512),
+//! single-process throughput beats Go's `klauspost/reedsolomon` on every
+//! configuration measured by the project gate (per-cell median of three
+//! full runs, 40 cells). Encode examples, default auto-threaded mode with a
+//! pooled shard layout: 50+20 at 256 KB shards 230 µs vs 906 µs; 10+30 at
+//! 1 MB 146 µs vs 905 µs; 4+2 at 16 MB 1.125 ms vs 2.006 ms; 4+2 at 4 KB
+//! 123 ns vs 133 ns. The reproducible `compare/` harness in the source
+//! tree, and the tables and caveats in the crate `README`, give the full
+//! picture (including the naive-allocation small-shard note and the
+//! many-process oversubscription caveat).
+//!
+//! # Architectures and SIMD
+//!
+//! One row kernel is implemented at several SIMD levels, and the fastest one
+//! the running CPU supports is selected once, at [`ReedSolomon::new`]:
+//! AVX-512+GFNI, AVX2+GFNI, AVX2, or SSSE3 on `x86_64` (with a scalar
+//! fallback); NEON on `aarch64` (the architectural baseline there, so
+//! effectively always); and a portable scalar kernel on every other target.
+//! Every level's correctness is certified in CI — natively, plus Intel SDE
+//! for the AVX-512 kernel and QEMU user-mode for the aarch64/NEON kernel.
+//!
+//! # Worker-pool lifecycle
+//!
+//! The worker pool is created lazily on the first parallel operation and
+//! parked when idle. After a parallel operation the workers briefly busy-wait
+//! (a few milliseconds, yielding their core to any other runnable thread)
+//! before parking, so back-to-back operations reuse hot workers and pay no
+//! thread-wake or C-state exit latency on the critical path; a serial phase
+//! or an idle codec parks and consumes no CPU. A codec capped to a single
+//! thread with [`ReedSolomon::with_max_threads`] never starts the pool.
 
 // `unsafe` is denied crate-wide and re-allowed only inside two audited
 // islands, each with its own contract class:

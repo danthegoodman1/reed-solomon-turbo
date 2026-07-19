@@ -1,0 +1,22 @@
+# Self-contained benchmark runner for reed-solomon-turbo. NOT published and
+# NOT part of the crate's package (the crate excludes `compare/`). It depends
+# on the crate by path so `./compare/run.sh` works straight from a clone.
+[package]
+name = "rs-turbo-compare"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+reed-solomon-turbo = { path = "../.." }
+
+[[bin]]
+name = "turbo"
+path = "src/main.rs"
+
+# Match the release profile of a real optimized build so the comparison is
+# fair (optimized codegen, thin LTO, single codegen unit).
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
