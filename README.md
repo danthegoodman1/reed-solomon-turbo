@@ -1,5 +1,10 @@
 # reed-solomon-turbo
 
+[![crates.io](https://img.shields.io/crates/v/reed-solomon-turbo.svg)](https://crates.io/crates/reed-solomon-turbo)
+[![docs.rs](https://img.shields.io/docsrs/reed-solomon-turbo)](https://docs.rs/reed-solomon-turbo)
+[![CI](https://github.com/danthegoodman1/reed-solomon-turbo/actions/workflows/ci.yml/badge.svg)](https://github.com/danthegoodman1/reed-solomon-turbo/actions/workflows/ci.yml)
+[![license: MIT OR Apache-2.0](https://img.shields.io/crates/l/reed-solomon-turbo.svg)](#license)
+
 Fast, dependency-free **systematic Reed-Solomon erasure coding** over GF(2^8)
 for Rust. Split data into `k` data shards plus `m` parity shards
 (`k >= 1`, `m >= 1`, `k + m <= 256`); any `k` of the `k + m` shards recover
