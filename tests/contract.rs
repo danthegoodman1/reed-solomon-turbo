@@ -117,6 +117,38 @@ fn contract_reconstruct_data_only_at(kind: KernelKind) {
     assert_eq!(shards[7].0, codeword[7]);
 }
 
+/// PLAN.md 5C: with every data shard present, `reconstruct_data` performs
+/// zero parity work — a parity-only-missing call is a no-op success: no
+/// buffer (present or missing, data or parity) is modified and the missing
+/// parity flags stay `false`. Guards the early return in
+/// `reconstruct_impl` (`missing_data == 0 && data_only`), which must fire
+/// before any plan lookup or kernel dispatch.
+#[test]
+fn contract_reconstruct_data_parity_only_missing_is_noop() {
+    for kind in suite_levels() {
+        let mut rng = StdRng::seed_from_u64(0x11D_900B);
+        let (k, m) = (5, 4);
+        let len = if cfg!(miri) { 8 } else { 96 };
+        let rs = ReedSolomon::new_with_kernel(k, m, kind).unwrap();
+        let mut codeword = random_shards(&mut rng, k + m, len);
+        rs.encode(&mut codeword).unwrap();
+
+        let mut shards: Vec<(Vec<u8>, bool)> = codeword.iter().map(|s| (s.clone(), true)).collect();
+        // Only parity shards missing; their buffers hold garbage that must
+        // remain byte-identical after the call (a no-op, not a rebuild).
+        for &e in &[k, k + 2] {
+            shards[e].0.fill(0xA7);
+            shards[e].1 = false;
+        }
+        let snapshot: Vec<Vec<u8>> = shards.iter().map(|(s, _)| s.clone()).collect();
+        rs.reconstruct_data(&mut shards).unwrap();
+        for (i, (buf, present)) in shards.iter().enumerate() {
+            assert_eq!(buf, &snapshot[i], "{kind:?}: buffer {i} modified");
+            assert_eq!(*present, i != k && i != k + 2, "{kind:?}: flag {i} changed");
+        }
+    }
+}
+
 /// Differential + reconstruct roundtrip at a long, aperiodic length.
 ///
 /// The position-encoded `fill_byte` data is periodic with period 256 (bytes

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::gf;
-use crate::kernels::{KernelKind, RowVec};
+use crate::kernels::{EncPlan, KernelKind, RowVec};
 use crate::matrix::{self, Matrix};
 use crate::par;
 
@@ -18,7 +18,24 @@ const MAX_TOTAL: usize = 256;
 
 /// Verify recomputes parity through a fixed stack buffer of this many bytes
 /// per chunk so it stays allocation-free at any shard length.
-const VERIFY_CHUNK: usize = 1024;
+///
+/// Sizing (PLAN.md 5C, measured at 4+2 @ 16 MB single-thread): parity rows
+/// are recomputed [`VERIFY_GROUP`] rows at a time per chunk — one kernel
+/// call per row group instead of one per row, so the data shards are
+/// streamed once per group rather than once per parity row — and 4 KiB
+/// chunks amortize the per-call kernel entry over 64 vector blocks while
+/// the chunk working set stays L1-resident. The original shape (1 KiB
+/// chunks, one row per call) measured 5.53 ms; this one 3.40 ms, with 8 KiB and
+/// 16 KiB chunks measured slightly worse (3.47 / 3.62 ms). The byte
+/// compare itself was already effectively vectorized (glibc `memcmp`
+/// dispatches to AVX2; ~5% of the verify profile) and is unchanged.
+const VERIFY_CHUNK: usize = 4096;
+
+/// Parity rows recomputed per verify kernel call ([`VERIFY_CHUNK`] bytes
+/// each); matches the widest K-const tile family so grouped calls stay on
+/// the fully unrolled kernels, and bounds the stack buffer at 16 KiB
+/// (worker stacks are 256 KiB).
+const VERIFY_GROUP: usize = 4;
 
 const EMPTY: &[u8] = &[];
 
@@ -128,6 +145,10 @@ pub struct ReedSolomon {
     /// SIMD level selected at construction; invariant: `kernel.supported()`
     /// was verified before it was stored (this makes the dispatch sound).
     kernel: KernelKind,
+    /// Cached per-encoder encode plan (PLAN.md 5A): prepared operand form
+    /// of the fixed encode coefficient block, consumed by the serial
+    /// encode path.
+    enc_plan: EncPlan,
     /// Cap on threads per operation, caller included (`usize::MAX` = no
     /// cap beyond auto sizing); see [`with_max_threads`](Self::with_max_threads).
     max_threads: usize,
@@ -192,11 +213,13 @@ impl ReedSolomon {
         }
         let matrix = matrix::systematic(data, total);
         debug_assert!(matrix.row_count() == total && matrix.col_count() == data);
+        let enc_plan = kernel.encode_plan(matrix.row_block(data, total), data, parity);
         Ok(ReedSolomon {
             data_shards: data,
             parity_shards: parity,
             matrix,
             kernel,
+            enc_plan,
             max_threads: Self::env_max_threads(),
             plans: RwLock::new(HashMap::new()),
         })
@@ -347,8 +370,17 @@ impl ReedSolomon {
             return Err(Error::EmptyShards);
         }
         // Parity rows k..k+m of the systematic matrix are one contiguous
-        // row-major coefficient block — exactly the kernel's shape.
-        self.dispatch_rows(parity, data, self.matrix.row_block(k, k + m), false);
+        // row-major coefficient block — exactly the kernel's shape. The
+        // serial path consumes the per-encoder cached plan (PLAN.md 5A):
+        // zero per-call operand setup on the hot-cache small-shard rows.
+        let coeffs = self.matrix.row_block(k, k + m);
+        let plan = par::plan(k, m, data[0].len(), self.max_threads);
+        if plan.threads == 1 {
+            self.kernel
+                .mul_add_rows_encode(&self.enc_plan, parity, data, coeffs);
+        } else {
+            par::mul_add_rows_parallel(self.kernel, parity, data, coeffs, false, plan);
+        }
         Ok(())
     }
 
@@ -427,27 +459,40 @@ impl ReedSolomon {
     /// found one (the overall answer is already `false` then).
     fn verify_range(&self, refs: &[&[u8]], from: usize, to: usize, mismatch: &AtomicBool) -> bool {
         let (k, m) = (self.data_shards, self.parity_shards);
-        let mut buf = [0u8; VERIFY_CHUNK];
+        let mut buf = [0u8; VERIFY_GROUP * VERIFY_CHUNK];
         let mut chunk_in: [&[u8]; MAX_TOTAL] = [EMPTY; MAX_TOTAL];
-        for p in 0..m {
-            let row = self.matrix.row(k + p);
-            let mut off = from;
-            while off < to {
-                if mismatch.load(Ordering::Relaxed) {
-                    return false;
-                }
-                let c = VERIFY_CHUNK.min(to - off);
-                for (slot, s) in chunk_in.iter_mut().zip(&refs[..k]) {
-                    *slot = &s[off..off + c];
-                }
-                let out: &mut [u8] = &mut buf[..c];
-                self.kernel
-                    .mul_add_rows(&mut [out], &chunk_in[..k], row, false);
-                if buf[..c] != refs[k + p][off..off + c] {
-                    return false;
-                }
-                off += c;
+        let mut off = from;
+        while off < to {
+            if mismatch.load(Ordering::Relaxed) {
+                return false;
             }
+            let c = VERIFY_CHUNK.min(to - off);
+            for (slot, s) in chunk_in.iter_mut().zip(&refs[..k]) {
+                *slot = &s[off..off + c];
+            }
+            let mut p0 = 0;
+            while p0 < m {
+                let g = (m - p0).min(VERIFY_GROUP);
+                {
+                    let mut outs: RowVec<&mut [u8]> = RowVec::new();
+                    for chunk in buf.chunks_exact_mut(VERIFY_CHUNK).take(g) {
+                        outs.push(&mut chunk[..c]);
+                    }
+                    self.kernel.mul_add_rows(
+                        outs.as_mut_slice(),
+                        &chunk_in[..k],
+                        self.matrix.row_block(k + p0, k + p0 + g),
+                        false,
+                    );
+                }
+                for (r, chunk) in buf.chunks_exact(VERIFY_CHUNK).take(g).enumerate() {
+                    if chunk[..c] != refs[k + p0 + r][off..off + c] {
+                        return false;
+                    }
+                }
+                p0 += g;
+            }
+            off += c;
         }
         true
     }
@@ -565,6 +610,24 @@ impl ReedSolomon {
     /// Fetches (or computes and caches) the decode plan for an erasure
     /// pattern. The only allocating path reachable from reconstruction, and
     /// only on the first sighting of a pattern.
+    ///
+    /// Strategy (PLAN.md 5B), measured on the Arrow Lake reference box at
+    /// 4 KB shards, single thread, medians of a pinned steady-state loop:
+    ///
+    /// - `RwLock<HashMap>` (this code): 10+4 reconstruct 710 ns with one
+    ///   hot pattern, 778 ns rotating all 1,001 four-missing patterns
+    ///   (every pattern cached), 1.55 µs first sighting (plan build);
+    ///   4+2 reconstruct ~172 ns.
+    /// - No cache (recompute per call): 1.24 µs hot / 1.46 µs rotating at
+    ///   10+4 (+74%), 260 ns at 4+2 (+51%, behind klauspost) — rejected.
+    /// - `HashMap` with a cheap multiply-fold hasher instead of SipHash:
+    ///   724 ns hot / 787 ns rotating — indistinguishable (the lookup
+    ///   cost is the lock and `Arc` traffic, not hashing) — rejected as
+    ///   added code for no measured gain.
+    ///
+    /// The rotating scenario shows the unbounded map stays fast at
+    /// realistic pattern populations (an entry is ~100 bytes; even the
+    /// full 1,470-pattern population of a 10+4 code is ~150 KB).
     fn decode_plan(&self, key: PresentSet) -> Arc<DecodePlan> {
         if let Some(plan) = self
             .plans

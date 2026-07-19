@@ -159,6 +159,7 @@ impl KernelKind {
     /// or if either row count exceeds [`MAX_ROWS`] (the SIMD levels size
     /// their pointer tables to that bound; checking here keeps the panic
     /// uniform across every level, scalar included).
+    #[inline] // thin forwarder on the 4 KB hot-cache path (PLAN.md 5A)
     pub(crate) fn mul_add_rows(
         self,
         outputs: &mut [&mut [u8]],
@@ -186,6 +187,8 @@ impl KernelKind {
     /// asserts it for the programmatic one, `best()` returns only detected
     /// levels), and every internal caller passes a codec-stored kind.
     #[allow(unsafe_code)] // the one place kernel levels are invoked
+    #[inline] // level match + per-level call; inlining removes one hop of
+    // call/spill overhead from the nanosecond-scale 4 KB rows (PLAN.md 5A)
     pub(crate) fn mul_add_rows_span(
         self,
         outputs: &mut [&mut [u8]],
@@ -229,6 +232,62 @@ impl KernelKind {
             // (It is a reachable *pattern* in every configuration — the
             // x86-64 and aarch64 arms are never compiled in together.)
             _ => unreachable!("kernel level not supported on this target"),
+        }
+    }
+}
+
+/// Per-codec cached encode plan (PLAN.md 5A — per-encoder cached row
+/// plans, zero per-call setup): the encode coefficient block is fixed at
+/// construction, so kernel families whose per-call operand preparation is
+/// measurable on the nanosecond-scale hot-cache rows cache the prepared
+/// form here. `Generic` means "no cached form; use the ordinary entry" —
+/// the only family that currently pays enough per-call setup to matter is
+/// AVX2+GFNI on its marquee shapes (`parity <= 2`, `data <= 4`).
+#[derive(Debug)]
+pub(crate) enum EncPlan {
+    Generic,
+    #[cfg(target_arch = "x86_64")]
+    GfniMarquee(avx2_gfni::MarqueePlan),
+}
+
+impl KernelKind {
+    /// Builds the cached encode plan for an `m × k` encode coefficient
+    /// block under this kernel level.
+    pub(crate) fn encode_plan(self, coeffs: &[u8], k: usize, m: usize) -> EncPlan {
+        #[cfg(target_arch = "x86_64")]
+        if self == KernelKind::Avx2Gfni
+            && let Some(plan) = avx2_gfni::marquee_plan(coeffs, k, m)
+        {
+            return EncPlan::GfniMarquee(plan);
+        }
+        let _ = (coeffs, k, m);
+        EncPlan::Generic
+    }
+
+    /// Encode-shaped row operation (`accumulate = false`, whole-operation
+    /// working set) taking the codec's cached [`EncPlan`]; behaviorally
+    /// identical to [`mul_add_rows`](Self::mul_add_rows) with the same
+    /// arguments (asserted by the differential suites, which route every
+    /// level's encode through here via the public API).
+    #[inline]
+    #[allow(unsafe_code)] // same feature invariant as mul_add_rows_span
+    pub(crate) fn mul_add_rows_encode(
+        self,
+        plan: &EncPlan,
+        outputs: &mut [&mut [u8]],
+        inputs: &[&[u8]],
+        coeffs: &[u8],
+    ) {
+        match plan {
+            // SAFETY: a `GfniMarquee` plan is only ever built for
+            // `KernelKind::Avx2Gfni` (see `encode_plan`), and a stored
+            // kind was verified supported at construction; the plan was
+            // built from this codec's coefficient block.
+            #[cfg(target_arch = "x86_64")]
+            EncPlan::GfniMarquee(mp) => unsafe {
+                avx2_gfni::encode_marquee(mp, outputs, inputs, coeffs)
+            },
+            EncPlan::Generic => self.mul_add_rows_span(outputs, inputs, coeffs, false, None),
         }
     }
 }

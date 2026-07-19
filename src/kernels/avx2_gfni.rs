@@ -1,17 +1,23 @@
 //! AVX2 + GFNI kernel: the GF(2^8) row operation on 32-byte vectors via
 //! `vgf2p8affineqb` (one instruction per constant × vector product).
 //!
-//! Work layout (PLAN.md 2E — position blocks with inner tiles), chosen per
-//! call shape from measurements on the Arrow Lake reference box:
+//! Work layout (PLAN.md 2E — position blocks with inner tiles; Phase 5
+//! added the robust family and the cached marquee entry), chosen per call
+//! shape from measurements on the Arrow Lake reference box:
 //!
 //! - **K-const tiles** (`k <= IN_MAJOR_MAX_K`, `m <= KCONST_MAX_M`): one
 //!   tile whose input loop is fully unrolled at a fixed padded width
 //!   (padding repeats input 0 with all-zero operands) — hoisted input
 //!   pointers and no loop-carried pointer chase measured ~30% faster than
 //!   the dynamic-`k` tiles. The `m <= 2, k <= 4` members (the 4+2 marquee)
-//!   additionally pin all operands in registers across the block loop.
-//!   Streaming working sets (past [`NT_TOTAL_MIN`]) use non-temporal
-//!   stores here.
+//!   additionally pin all operands in registers across the block loop, are
+//!   compile-time specialized on the accumulate flag, and have a planned
+//!   encode entry ([`encode_marquee`]) fed by a per-codec operand table
+//!   ([`marquee_plan`]) — PLAN.md 5A, together worth ~20 ns of the
+//!   ~130 ns 4 KB encode. Streaming working sets (past [`NT_TOTAL_MIN`])
+//!   use non-temporal stores plus a software input prefetch ([`PF_DIST`]:
+//!   16 MB single-thread encode 2.21 -> 1.66 ms, reconstruct 2.60 ->
+//!   2.11-2.20 ms).
 //! - **Input-major** (`k <= IN_MAJOR_MAX_K`, `m > KCONST_MAX_M`): all `k`
 //!   input vectors are held in registers per position block while every
 //!   output row streams through once — inputs are read exactly once per
@@ -21,11 +27,22 @@
 //!   dynamic-`k` pass over all inputs per position block, so outputs are
 //!   written exactly once and inputs are re-read only `ceil(m / MAX_TILE)`
 //!   times.
+//! - **Robust strip tiles** ([`strip_tiles`], PLAN.md R2/5D): when the
+//!   input-major/output-major shapes meet a cache-set-hostile row layout
+//!   (naive page-aligned shard allocations — see [`set_conflict`]), the
+//!   many concurrent same-set streams of those layouts pile store RFOs
+//!   onto one L1 set and exhaust the prefetchers' stream trackers. The
+//!   robust pass processes L2-resident position strips with narrow
+//!   K-const tiles and bounded input batches instead; measured
+//!   single-thread under the naive layout: 10+30 @ 1 MB encode 3.59 ->
+//!   2.06 ms, 50+20 @ 256 KB reconstruct 866 -> 269 µs, 50+20 encode
+//!   2.99 -> 1.54 ms — while clean layouts never take this route and are
+//!   byte-identical either way.
 //!
 //! Per-(output,input) `gf2p8affineqb` operands come straight from the const
-//! [`GFNI_AFFINE`] table (the table index *is* the derivation; nothing is
-//! built per call) via a small per-tile stack array that the block loops
-//! broadcast from. Main loops cover 64 bytes per iteration (2× unroll) where
+//! [`GFNI_AFFINE`] table (the table index *is* the derivation; only the
+//! marquee encode shapes additionally cache a prebuilt per-codec table)
+//! via a small per-tile stack array that the block loops broadcast from. Main loops cover 64 bytes per iteration (2× unroll) where
 //! the tile's register budget allows, then one 32-byte block; the final
 //! `len % 32` bytes run through the scalar tail (plus, on the non-temporal
 //! path, a scalar alignment head).
@@ -68,6 +85,117 @@ const KCONST_MAX_M: usize = 4;
 /// detection if profiles ask for it).
 const NT_TOTAL_MIN: usize = 8 << 20;
 
+/// L1D set associativity of the reference box's 48 KiB P-core L1D. A row
+/// layout is cache-set hostile (PLAN.md risk R2/5D) when at least this
+/// many rows share one set (address bits [11:6]): the k-const and
+/// multi-output kernels hold every row's stream live at once, so once the
+/// live-line count *reaches* associativity there is zero headroom — the
+/// hardware prefetchers' extra fetches and the outputs' read-for-ownership
+/// fills evict lines that are still needed, and the streams collapse.
+/// (Exactly-at-associativity already thrashes: the reopened-5D 10+4
+/// reconstruct is 10 inputs + 2 outputs = 12 rows in one set, and flips
+/// between 208 µs and 247-253 µs per process until routed to the robust
+/// pass.) Naive page-aligned shard allocations (every shard at one page
+/// offset — what `make([]byte)` / `Vec` produce for large shards) put
+/// *every* row in one set; measured at 10+30 @ 1 MB single-thread encode:
+/// 3.59 ms vs 1.42 ms staggered, 51% of cycles
+/// `exe_activity.bound_on_stores`. Real allocator layouts are either
+/// aliased like this (max bucket = all rows) or spread (max bucket 1-2),
+/// so the exact value is uncritical as long as it sits between them.
+const CONFLICT_WAYS: usize = 12;
+
+/// Working-set budget (bytes, all rows together) of one position strip in
+/// the strip-mined pass ([`strip_tiles`]) when the strip's rows are
+/// **re-read** — a shape that batches inputs (`k > IN_MAJOR_MAX_K`) or
+/// tiles a wide output (`m > tw`) touches each strip more than once. Sized
+/// so those re-touches stay L2-resident (3 MiB P-core L2 / 1 MiB-per-core
+/// E-cluster share on the reference box) instead of returning to DRAM.
+const STRIP_WS: usize = 1 << 20;
+
+/// Working-set budget for a strip whose rows are each touched **exactly
+/// once** — the single-input-pass k-const band (`k <= IN_MAJOR_MAX_K`,
+/// one output tile, so inputs are read once and NT outputs written once,
+/// no re-read). Then only the *page* footprint matters, not L2 residency:
+/// the strip just has to be small enough to stay inside the L2 TLB
+/// (~2048 4 KiB entries) so the aliased whole-row TLB thrash can't happen
+/// (PLAN.md 5D), and large enough to amortize the per-strip tile setup.
+/// 3.5 MiB / (k+m) gives ~256 KiB strips at 10+4 (896 pages, well inside
+/// the TLB); measured on the flip-prone naive 10+4: the 1 MiB budget's
+/// ~73 KiB strips left encode occasionally spiking (213-303 µs), 3.5 MiB
+/// steadies it at ~219-228 µs while reconstruct stays ~205 µs.
+const STRIP_WS_ONCE: usize = 7 << 19;
+
+/// Floor for the strip length, keeping per-strip tile-call overhead
+/// negligible even at extreme row counts (256 rows × 8 KiB ≈ 2 MiB still
+/// roughly honors the L2 budget).
+const STRIP_MIN: usize = 8 << 10;
+
+/// Strip length for `rows` total rows under a working-set `budget`: the
+/// largest 64-byte multiple whose all-rows footprint honors it, floored
+/// at [`STRIP_MIN`].
+#[inline]
+fn strip_len_ws(rows: usize, budget: usize) -> usize {
+    ((budget / rows.max(1)).max(STRIP_MIN)) & !63
+}
+
+/// Strip length for `rows` total rows: the largest 64-byte multiple whose
+/// all-rows footprint honors [`STRIP_WS`], floored at [`STRIP_MIN`].
+#[inline]
+fn strip_len(rows: usize) -> usize {
+    strip_len_ws(rows, STRIP_WS)
+}
+
+/// Input rows per batch in the robust strip-mined pass ([`strip_tiles`]).
+/// Sized so that one batch's input lines plus one tile's output lines at a
+/// position (`ROBUST_BATCH + ROBUST_TILE = 12`) never exceed L1/L2
+/// associativity even under FULL set aliasing: glibc serves large naive
+/// allocations from buddy blocks that are sometimes physically
+/// size-aligned, which makes not just the L1 set bits [11:6] but also the
+/// L2 set bits [17:12] identical across every row — the worst case this
+/// path must survive (Go's arena allocator never produces it, which is
+/// why klauspost is immune). Measured on the naive 50+20 @ 256 KB
+/// single-thread rows, which flip between the two physical states run to
+/// run: 12-input batches degraded from 1.69/0.28 ms (enc/rec, spread
+/// pages) to 2.0-2.7/0.35-0.39 ms (aligned pages); 8-input batches hold
+/// both states close (see the numbers beside the batch loop).
+const ROBUST_BATCH: usize = 6;
+
+/// Output rows per tile in the robust strip-mined pass ([`strip_tiles`]):
+/// enough that input re-reads (once per tile) stay cheap, few enough that
+/// one position's concurrently live lines — a batch's inputs plus one
+/// tile's outputs, all in ONE cache set under full aliasing — stay within
+/// associativity. Measured on the flip-prone naive 10+30 @ 1 MB
+/// single-thread rows, which flip between physical-page states run to
+/// run: at 10+30 (k=10, single batch) tiles of 4 (14 lines/set) leave the
+/// aligned state thrashing across tile passes (1.83-1.99 ms usually,
+/// 2.6+ ms in that state), tiles of 3 (13 lines) hold 1.76-2.00 ms in
+/// every observed state, and tiles of 2 regress the common state (more
+/// passes: 2.1-2.3 ms) — hence the per-shape `tw = 13 - k` clamp at the
+/// tile loop; batched shapes (`k > 12`) use the full width of 4 with
+/// [`ROBUST_BATCH`]-bounded input batches.
+const ROBUST_TILE: usize = 4;
+
+/// Detects cache-set-hostile row layouts: true when at least
+/// [`CONFLICT_WAYS`] rows' base addresses share L1 set bits [11:6] (64
+/// sets of 64-byte lines) — at-associativity already leaves no headroom
+/// for prefetch/RFO fills (see [`CONFLICT_WAYS`]). One cheap pass over the
+/// row lists, consulted only after the `k + m >= CONFLICT_WAYS` pre-gate,
+/// so never on shapes too small to thrash (the 4 KB hot path never scans).
+fn set_conflict(outputs: &[&mut [u8]], inputs: &[&[u8]]) -> bool {
+    let mut buckets = [0u16; 64];
+    let mut worst = 0u16;
+    let all = outputs
+        .iter()
+        .map(|o| o.as_ptr().addr())
+        .chain(inputs.iter().map(|i| i.as_ptr().addr()));
+    for addr in all {
+        let b = (addr >> 6) & 63;
+        buckets[b] += 1;
+        worst = worst.max(buckets[b]);
+    }
+    usize::from(worst) >= CONFLICT_WAYS
+}
+
 /// Output store, compile-time selected: plain unaligned store, or a
 /// non-temporal stream store when `NT` (entry has verified 32-byte
 /// alignment of every output row and issues `sfence` after the pass).
@@ -83,6 +211,126 @@ unsafe fn st<const NT: bool>(p: *mut u8, v: __m256i) {
             _mm256_stream_si256(p.cast(), v);
         } else {
             _mm256_storeu_si256(p.cast(), v);
+        }
+    }
+}
+
+/// Prebuilt operand block for the marquee encode shapes (`m <= 2`,
+/// `k <= 4`): the `2 × 4` padded GFNI affine table derived from the
+/// encode coefficient block once at codec construction (PLAN.md 5A —
+/// per-encoder cached row plans; building it per call is measurable at
+/// ~150 ns/op on the 4 KB hot-cache rows).
+#[derive(Debug, Clone)]
+pub(crate) struct MarqueePlan {
+    aff: [u64; 2 * 4],
+}
+
+/// Builds a [`MarqueePlan`] for an `m × k` encode coefficient block, or
+/// `None` when the shape is not a marquee shape.
+pub(crate) fn marquee_plan(coeffs: &[u8], k: usize, m: usize) -> Option<MarqueePlan> {
+    if m == 0 || m > 2 || k == 0 || k > 4 {
+        return None;
+    }
+    let mut aff = [0u64; 8];
+    for o in 0..m {
+        for i in 0..k {
+            aff[o * 4 + i] = GFNI_AFFINE[coeffs[o * k + i] as usize];
+        }
+    }
+    Some(MarqueePlan { aff })
+}
+
+/// Planned encode entry for the marquee shapes: routes straight to the
+/// fully hoisted `k <= 4` tiles with the prebuilt operand block —
+/// skipping the generic entry's per-call operand build, layout checks,
+/// and family dispatch (worth ~8-10 ns of the ~130 ns 4 KB encode). The
+/// rare shapes the plan cannot serve exactly (non-temporal working sets)
+/// fall back to the generic entry, whose per-call setup is noise at
+/// those sizes.
+///
+/// # Safety
+/// As [`mul_add_rows`] (`avx2`+`gfni` present); additionally `plan` must
+/// have been built by [`marquee_plan`] from this exact `coeffs` block
+/// (`m <= 2` rows × `k <= 4` columns).
+#[target_feature(enable = "avx2,gfni")]
+pub(crate) unsafe fn encode_marquee(
+    plan: &MarqueePlan,
+    outputs: &mut [&mut [u8]],
+    inputs: &[&[u8]],
+    coeffs: &[u8],
+) {
+    let len = super::assert_shapes(outputs, inputs, coeffs);
+    let k = inputs.len();
+    let m = outputs.len();
+    debug_assert!((1..=2).contains(&m) && (1..=4).contains(&k));
+    if len < VW {
+        super::scalar::mul_add_rows(outputs, inputs, coeffs, false);
+        return;
+    }
+    if (k + m).saturating_mul(len) >= NT_TOTAL_MIN {
+        // Big enough for the non-temporal path: take the generic entry
+        // (its alignment analysis and head peel matter, its setup does
+        // not).
+        // SAFETY: forwarded caller contract.
+        unsafe { mul_add_rows(outputs, inputs, coeffs, false, None) };
+        return;
+    }
+    // SAFETY: shapes asserted above; features per caller contract; the
+    // padding input-pointer slots repeat input 0 under all-zero operands.
+    unsafe {
+        let mut ins = [inputs[0].as_ptr(); 4];
+        for (slot, inp) in ins.iter_mut().zip(inputs) {
+            *slot = inp.as_ptr();
+        }
+        let mut outs = [core::ptr::null_mut::<u8>(); 2];
+        for (slot, out) in outs.iter_mut().zip(outputs.iter_mut()) {
+            *slot = out.as_mut_ptr();
+        }
+        let aff = plan.aff.as_ptr();
+        // Uniform-misalignment re-basing: large real-world allocations
+        // share one alignment residue (glibc mmap: 16 bytes past a page),
+        // and vector loads that straddle cache lines are measurable on
+        // the ~130 ns 4 KB rows. When every row shares one nonzero
+        // residue, run one unaligned 32-byte block at position 0, then
+        // re-base all rows to the next 32-byte boundary and run the main
+        // loop fully aligned. The overlap (positions re-based over
+        // [advance, 32)) recomputes identical bytes — pure overwrite, so
+        // writing them twice is observably identical (encode never
+        // accumulates). Small heap shards (glibc chunks drift 16 bytes
+        // per allocation, so residues alternate 16/0 mod 32) fail the
+        // uniformity test and keep the plain unaligned loop — a ~3%
+        // penalty vs page-aligned buffers that per-row re-basing cannot
+        // remove (rows advance in lockstep within one fused pass).
+        let mis = outputs[0].as_ptr().addr() % VW;
+        let advance = if mis != 0
+            && len >= 2 * VW
+            && outputs.iter().all(|o| o.as_ptr().addr() % VW == mis)
+            && inputs.iter().all(|i| i.as_ptr().addr() % VW == mis)
+        {
+            if m == 1 {
+                tile1_k4::<false, false, false>(outs.as_ptr(), ins.as_ptr(), aff, VW);
+            } else {
+                tile2_k4::<false, false, false>(outs.as_ptr(), ins.as_ptr(), aff, VW);
+            }
+            let adv = VW - mis;
+            for p in ins.iter_mut() {
+                *p = p.add(adv);
+            }
+            for p in outs.iter_mut().take(m) {
+                *p = p.add(adv);
+            }
+            adv
+        } else {
+            0
+        };
+        let vec_len = (len - advance) - (len - advance) % VW;
+        if m == 1 {
+            tile1_k4::<false, false, false>(outs.as_ptr(), ins.as_ptr(), aff, vec_len);
+        } else {
+            tile2_k4::<false, false, false>(outs.as_ptr(), ins.as_ptr(), aff, vec_len);
+        }
+        if advance + vec_len < len {
+            super::scalar_tail(outputs, inputs, coeffs, false, advance + vec_len);
         }
     }
 }
@@ -141,6 +389,32 @@ pub(crate) unsafe fn mul_add_rows(
     let k = inputs.len();
     let m = outputs.len();
     let mis = outputs[0].as_ptr().addr() % VW;
+    // Cache-set-hostile layouts route to the strip-mined pass (PLAN.md
+    // R2/5D); detection is on the original rows (the NT head-peel below
+    // shifts every row uniformly, so the verdict is unchanged by it).
+    //
+    // The `k + m >= CONFLICT_WAYS` pre-gate keeps `set_conflict` (and its
+    // 64-bucket scan) off every shape too small to alias-thrash at all:
+    // with fewer than `CONFLICT_WAYS` rows total, no L1 set can reach the
+    // associativity even under full page aliasing, so `set_conflict` could
+    // only ever return false. This is what protects the 4 KB hot path —
+    // 4+2 is 6 rows, short-circuited before the scan — and it changes no
+    // prior decision (every shape the old `m > KCONST_MAX_M ||
+    // k > IN_MAJOR_MAX_K` gate admitted with `k + m < CONFLICT_WAYS` had
+    // `set_conflict == false` anyway). It additionally admits the k-const
+    // band (`m <= KCONST_MAX_M`, `k <= IN_MAJOR_MAX_K`) with
+    // `k + m >= CONFLICT_WAYS` — 10+4 reconstruct (10 in + 2 out = 12) and
+    // encode (10 in + 4 out = 14) — which the old gate excluded, leaving
+    // those aliased shapes on `kconst_tiles`'s 12-14 concurrent same-set
+    // streams (the reopened 5D failure).
+    let robust = k + m >= CONFLICT_WAYS && set_conflict(outputs, inputs);
+    // Non-temporal stores stay engaged for the whole k-const band
+    // (`m <= KCONST_MAX_M`, `k <= IN_MAJOR_MAX_K`), robust or not: both the
+    // plain k-const tiles and the robust *single-input-pass* strip write
+    // each output line exactly once (no accumulate read-back), so NT is
+    // always sound and always cuts the read-for-ownership traffic. (The
+    // wider robust shapes that *do* batch inputs and accumulate across
+    // batches have `m > KCONST_MAX_M`, so they never reach this `nt`.)
     let nt = !accumulate
         && k <= IN_MAJOR_MAX_K
         && m <= KCONST_MAX_M
@@ -166,11 +440,12 @@ pub(crate) unsafe fn mul_add_rows(
                 coeffs,
                 accumulate,
                 true,
+                robust,
             )
         };
     } else {
         // SAFETY: shapes asserted above; features guaranteed by our caller.
-        unsafe { aligned_body(outputs, inputs, coeffs, accumulate, nt) };
+        unsafe { aligned_body(outputs, inputs, coeffs, accumulate, nt, robust) };
     }
 }
 
@@ -180,6 +455,7 @@ pub(crate) unsafe fn mul_add_rows(
 /// # Safety
 /// As [`mul_add_rows`] (shapes validated, features present); when `nt`,
 /// every output row is 32-byte aligned.
+#[inline] // collapse the entry chain on the 4 KB hot path (5A)
 #[target_feature(enable = "avx2,gfni")]
 unsafe fn aligned_body(
     outputs: &mut [&mut [u8]],
@@ -187,12 +463,13 @@ unsafe fn aligned_body(
     coeffs: &[u8],
     accumulate: bool,
     nt: bool,
+    robust: bool,
 ) {
     let len = outputs[0].len();
     let vec_len = len - len % VW;
     if vec_len > 0 {
         // SAFETY: forwarded caller contract.
-        unsafe { vector_pass(outputs, inputs, coeffs, accumulate, vec_len, nt) };
+        unsafe { vector_pass(outputs, inputs, coeffs, accumulate, vec_len, nt, robust) };
     }
     if vec_len < len {
         super::scalar_tail(outputs, inputs, coeffs, accumulate, vec_len);
@@ -204,6 +481,7 @@ unsafe fn aligned_body(
 ///
 /// # Safety
 /// avx2+gfni present; shapes validated by [`mul_add_rows`].
+#[inline] // collapse the entry chain on the 4 KB hot path (5A)
 #[target_feature(enable = "avx2,gfni")]
 unsafe fn vector_pass(
     outputs: &mut [&mut [u8]],
@@ -212,6 +490,7 @@ unsafe fn vector_pass(
     accumulate: bool,
     len: usize,
     nt: bool,
+    robust: bool,
 ) {
     let k = inputs.len();
     // Raw input pointer table; only entries `..k` (plus the few padding
@@ -224,12 +503,12 @@ unsafe fn vector_pass(
             ins.add(i).write(inp.as_ptr());
         }
         if nt {
-            dispatch::<true>(outputs, ins, k, coeffs, accumulate, len);
+            dispatch::<true>(outputs, ins, k, coeffs, accumulate, len, robust);
             // Publish the streamed stores before the &mut borrows are
             // released (plain release orderings do not fence NT stores).
             _mm_sfence();
         } else {
-            dispatch::<false>(outputs, ins, k, coeffs, accumulate, len);
+            dispatch::<false>(outputs, ins, k, coeffs, accumulate, len, robust);
         }
     }
 }
@@ -249,20 +528,205 @@ unsafe fn dispatch<const NT: bool>(
     coeffs: &[u8],
     accumulate: bool,
     len: usize,
+    robust: bool,
 ) {
     let m = outputs.len();
     // SAFETY: forwarded caller contract.
     unsafe {
-        if k <= IN_MAJOR_MAX_K {
-            // Few inputs: the input loop is fully unrolled at a fixed padded
-            // width (padding repeats input 0 with zero operands).
-            if m <= KCONST_MAX_M {
-                kconst_tiles::<NT>(outputs, ins, k, coeffs, accumulate, len);
-            } else {
-                in_major::<NT>(outputs, ins, k, coeffs, accumulate, len);
-            }
+        if robust {
+            // Cache-set-hostile layout (see `set_conflict`): process the
+            // op in position strips so the concurrent page/cache-set
+            // footprint stays bounded instead of spanning the whole row.
+            // Covers the wide shapes (bounded input streams + narrow tiles
+            // keep the live-line count within associativity) and — since
+            // 5D — the k-const band (e.g. aliased 10+4 reconstruct/encode),
+            // whose whole-row k-const kernels TLB-thrash under aliasing
+            // (208 <-> 253 µs per-process flip -> steady ~211 µs).
+            strip_tiles::<NT>(outputs, ins, k, coeffs, accumulate, len);
+        } else if k <= IN_MAJOR_MAX_K && m <= KCONST_MAX_M {
+            // Few inputs, few outputs, benign layout: the input loop is
+            // fully unrolled at a fixed padded width (padding repeats
+            // input 0 with zero operands).
+            kconst_tiles::<NT>(outputs, ins, k, coeffs, accumulate, len);
+        } else if k <= IN_MAJOR_MAX_K {
+            in_major::<NT>(outputs, ins, k, coeffs, accumulate, len);
         } else {
             out_major::<NT>(outputs, ins, k, coeffs, accumulate, len);
+        }
+    }
+}
+
+/// Distance (bytes ahead of the current position) of the software input
+/// prefetches in the non-temporal marquee tiles: far enough to cover
+/// L3/DRAM latency at the tiles' per-block issue rate, near enough that
+/// prefetched lines are still resident when demanded.
+const PF_DIST: usize = 2048;
+
+/// Strip-mined narrow-tile pass for cache-set-hostile layouts (PLAN.md
+/// R2 / 5D): positions are processed in [`strip_len`]-sized strips;
+/// within a strip, output rows are covered by tiles of at most
+/// [`ROBUST_TILE`] rows, and inputs by column batches of at most
+/// [`IN_MAJOR_MAX_K`] rows (partial sums accumulate through the output
+/// rows between batches). Every tile is a fully input-unrolled K-const
+/// tile — 64-byte whole-line blocks, accumulators in registers.
+/// Properties, measured on the reference box:
+///
+/// - at most `ROBUST_TILE + IN_MAJOR_MAX_K` streams are live at any
+///   time, which the L2 hardware prefetchers' stream trackers can hold —
+///   with all rows aliased to one L1 set, dozens of concurrent streams
+///   otherwise exceed the trackers and every input line pays demand
+///   latency (measured 866 µs vs 287 µs at naive 50+20 @ 256 KB
+///   single-thread reconstruct);
+/// - bounded write streams cannot pile RFO fills onto one L1 set (the
+///   failure mode behind 3.59 ms vs 1.42 ms at naive 10+30 @ 1 MB
+///   single-thread encode: 51% of cycles `exe_activity.bound_on_stores`);
+/// - every line is touched once, whole (64-byte blocks) — no half-line
+///   refetches under conflict evictions;
+/// - the strip working set is L2-bounded, so the input re-reads (once
+///   per output tile) and the between-batch output accumulates stay L2
+///   hits; DRAM sees only the compulsory traffic.
+///
+/// Byte results are identical to every other layout: positions are
+/// independent, and each output byte XOR-accumulates the same per-input
+/// affine products (GF(2^8) addition is XOR — associative and
+/// commutative, and the kernels' per-position accumulation order is not
+/// observable in the result).
+///
+/// # Safety
+/// avx2+gfni present; shapes validated; `ins` holds `k` valid input
+/// pointers.
+#[target_feature(enable = "avx2,gfni")]
+unsafe fn strip_tiles<const NT: bool>(
+    outputs: &mut [&mut [u8]],
+    ins: *mut *const u8,
+    k: usize,
+    coeffs: &[u8],
+    accumulate: bool,
+    len: usize,
+) {
+    // SAFETY: pointer tables sized by the module invariants; see contract.
+    unsafe {
+        let m = outputs.len();
+        let ins = ins.cast_const();
+        // Per-(tile, batch) operand block (`ROBUST_TILE × padded-k`) and
+        // batch input pointers (real rows then padding repeats of the
+        // batch's row 0 with all-zero operands).
+        let mut aff = [0u64; ROBUST_TILE * IN_MAJOR_MAX_K];
+        let mut ins_s = [core::ptr::null::<u8>(); IN_MAJOR_MAX_K];
+        let mut outs = [core::ptr::null_mut::<u8>(); ROBUST_TILE];
+        // Input batching and tile width by shape class — all measured on
+        // the flip-prone aligned-physical-pages (naive-mmap) state:
+        //
+        // - `k <= IN_MAJOR_MAX_K` (all such shapes): one input pass. Every
+        //   input is read once (no re-read, no accumulate read-back), so
+        //   the outputs are written exactly once and non-temporal stores
+        //   stay engaged. The strip-blocking alone bounds the *page*
+        //   footprint that made the whole-row k-const kernels TLB-thrash
+        //   under aliasing (measured 10+4 reconstruct: whole-row NT flips
+        //   208 <-> 253 µs per process; strip-blocked NT is a steady
+        //   ~211 µs). The k-const band (`m <= KCONST_MAX_M`) uses a
+        //   full-width output tile so its <= 4 outputs are produced in a
+        //   single pass over the inputs; a wide output (`m > KCONST_MAX_M`,
+        //   e.g. 10+30) instead uses a narrow `13 - k` tile, trading input
+        //   re-reads for a per-position live-line count within
+        //   associativity (many output rows can't all stay resident).
+        // - `k > IN_MAJOR_MAX_K` (e.g. 50+20): bound the *input* streams to
+        //   ROBUST_BATCH and accumulate across batches (regular stores —
+        //   the read-back defeats NT, and `m > KCONST_MAX_M` there anyway),
+        //   with a full-width output tile.
+        let single_input_pass = k <= IN_MAJOR_MAX_K;
+        let tw = if single_input_pass && m > KCONST_MAX_M {
+            (13 - k).clamp(1, ROBUST_TILE)
+        } else {
+            ROBUST_TILE
+        };
+        let cap = if single_input_pass {
+            IN_MAJOR_MAX_K
+        } else {
+            ROBUST_BATCH
+        };
+        // When every row is touched exactly once — a single input batch
+        // (`single_input_pass`) feeding a single output tile (`m <= tw`),
+        // i.e. the k-const band — there is no re-read to keep L2-resident,
+        // so the strip only has to stay TLB-bounded and is sized by the
+        // larger [`STRIP_WS_ONCE`]. Everything else re-touches rows (batch
+        // input re-reads or wide-output input re-reads) and is sized for
+        // L2 residency by [`STRIP_WS`].
+        let strip = if single_input_pass && m <= tw {
+            strip_len_ws(k + m, STRIP_WS_ONCE)
+        } else {
+            strip_len(k + m)
+        };
+        let mut s0 = 0usize;
+        while s0 < len {
+            let sl = (len - s0).min(strip);
+            let mut o0 = 0usize;
+            while o0 < m {
+                let t = (m - o0).min(tw);
+                for (slot, row) in outs.iter_mut().zip(outputs[o0..o0 + t].iter_mut()) {
+                    *slot = row.as_mut_ptr().add(s0);
+                }
+                let op = outs.as_ptr();
+                let mut b0 = 0usize;
+                while b0 < k {
+                    let kb = (k - b0).min(cap);
+                    let kp = match kb {
+                        1..=4 => 4,
+                        5 | 6 => 6,
+                        7 | 8 => 8,
+                        9 | 10 => 10,
+                        _ => 12,
+                    };
+                    for (i, slot) in ins_s.iter_mut().enumerate().take(kb) {
+                        *slot = (*ins.add(b0 + i)).add(s0);
+                    }
+                    let pad = ins_s[0];
+                    for slot in ins_s.iter_mut().take(kp).skip(kb) {
+                        *slot = pad;
+                    }
+                    for j in 0..t {
+                        for i in 0..kb {
+                            aff[j * kp + i] = GFNI_AFFINE[coeffs[(o0 + j) * k + b0 + i] as usize];
+                        }
+                        for i in kb..kp {
+                            aff[j * kp + i] = 0;
+                        }
+                    }
+                    let insp = ins_s.as_ptr();
+                    let affp = aff.as_ptr();
+                    // Later batches accumulate onto the earlier partial
+                    // sums regardless of the caller's accumulate flag.
+                    let acc = accumulate || b0 > 0;
+                    match (t, kp) {
+                        (1, 4) if acc => tile1_k4::<NT, false, true>(op, insp, affp, sl),
+                        (1, 4) => tile1_k4::<NT, false, false>(op, insp, affp, sl),
+                        (1, 6) => tile1_kc6::<NT, false>(op, insp, affp, sl, acc),
+                        (1, 8) => tile1_kc8::<NT, false>(op, insp, affp, sl, acc),
+                        (1, 10) => tile1_kc10::<NT, false>(op, insp, affp, sl, acc),
+                        (1, 12) => tile1_kc12::<NT, false>(op, insp, affp, sl, acc),
+                        (2, 4) if acc => tile2_k4::<NT, false, true>(op, insp, affp, sl),
+                        (2, 4) => tile2_k4::<NT, false, false>(op, insp, affp, sl),
+                        (2, 6) => tile2_kc6::<NT, false>(op, insp, affp, sl, acc),
+                        (2, 8) => tile2_kc8::<NT, false>(op, insp, affp, sl, acc),
+                        (2, 10) => tile2_kc10::<NT, false>(op, insp, affp, sl, acc),
+                        (2, 12) => tile2_kc12::<NT, false>(op, insp, affp, sl, acc),
+                        (3, 4) => tile3_kc4::<NT, false>(op, insp, affp, sl, acc),
+                        (3, 6) => tile3_kc6::<NT, false>(op, insp, affp, sl, acc),
+                        (3, 8) => tile3_kc8::<NT, false>(op, insp, affp, sl, acc),
+                        (3, 10) => tile3_kc10::<NT, false>(op, insp, affp, sl, acc),
+                        (3, 12) => tile3_kc12::<NT, false>(op, insp, affp, sl, acc),
+                        (4, 4) => tile4_kc4::<NT, false>(op, insp, affp, sl, acc),
+                        (4, 6) => tile4_kc6::<NT, false>(op, insp, affp, sl, acc),
+                        (4, 8) => tile4_kc8::<NT, false>(op, insp, affp, sl, acc),
+                        (4, 10) => tile4_kc10::<NT, false>(op, insp, affp, sl, acc),
+                        (4, 12) => tile4_kc12::<NT, false>(op, insp, affp, sl, acc),
+                        _ => unreachable!("robust tiles are 1..=4 x {{4,6,8,10,12}}"),
+                    }
+                    b0 += kb;
+                }
+                o0 += t;
+            }
+            s0 += sl;
         }
     }
 }
@@ -435,10 +899,20 @@ unsafe fn kconst_tiles<const NT: bool>(
         for i in k..kp {
             ins.add(i).write(*ins);
         }
-        let mut aff = [0u64; KCONST_MAX_M * IN_MAJOR_MAX_K];
+        // Only the `m × kp` prefix is ever read; writing exactly the used
+        // entries (values, then zeros for the padded columns) instead of
+        // zero-initializing the whole array keeps this off the 4 KB
+        // hot-cache rows' critical path (Phase 5A: a 384-byte zeroing per
+        // call is measurable at ~150 ns/op).
+        let mut aff_store = MaybeUninit::<[u64; KCONST_MAX_M * IN_MAJOR_MAX_K]>::uninit();
+        let aff = aff_store.as_mut_ptr().cast::<u64>();
         for o in 0..m {
             for i in 0..k {
-                aff[o * kp + i] = GFNI_AFFINE[coeffs[o * k + i] as usize];
+                aff.add(o * kp + i)
+                    .write(GFNI_AFFINE[coeffs[o * k + i] as usize]);
+            }
+            for i in k..kp {
+                aff.add(o * kp + i).write(0);
             }
         }
         let mut outs = [core::ptr::null_mut::<u8>(); KCONST_MAX_M];
@@ -447,28 +921,30 @@ unsafe fn kconst_tiles<const NT: bool>(
         }
         let outs = outs.as_ptr();
         let ins = ins.cast_const();
-        let aff = aff.as_ptr();
+        let aff = aff.cast_const();
         match (m, kp) {
-            (1, 4) => tile1_k4::<NT>(outs, ins, aff, len, accumulate),
-            (1, 6) => tile1_kc6::<NT>(outs, ins, aff, len, accumulate),
-            (1, 8) => tile1_kc8::<NT>(outs, ins, aff, len, accumulate),
-            (1, 10) => tile1_kc10::<NT>(outs, ins, aff, len, accumulate),
-            (1, 12) => tile1_kc12::<NT>(outs, ins, aff, len, accumulate),
-            (2, 4) => tile2_k4::<NT>(outs, ins, aff, len, accumulate),
-            (2, 6) => tile2_kc6::<NT>(outs, ins, aff, len, accumulate),
-            (2, 8) => tile2_kc8::<NT>(outs, ins, aff, len, accumulate),
-            (2, 10) => tile2_kc10::<NT>(outs, ins, aff, len, accumulate),
-            (2, 12) => tile2_kc12::<NT>(outs, ins, aff, len, accumulate),
-            (3, 4) => tile3_kc4::<NT>(outs, ins, aff, len, accumulate),
-            (3, 6) => tile3_kc6::<NT>(outs, ins, aff, len, accumulate),
-            (3, 8) => tile3_kc8::<NT>(outs, ins, aff, len, accumulate),
-            (3, 10) => tile3_kc10::<NT>(outs, ins, aff, len, accumulate),
-            (3, 12) => tile3_kc12::<NT>(outs, ins, aff, len, accumulate),
-            (4, 4) => tile4_kc4::<NT>(outs, ins, aff, len, accumulate),
-            (4, 6) => tile4_kc6::<NT>(outs, ins, aff, len, accumulate),
-            (4, 8) => tile4_kc8::<NT>(outs, ins, aff, len, accumulate),
-            (4, 10) => tile4_kc10::<NT>(outs, ins, aff, len, accumulate),
-            (4, 12) => tile4_kc12::<NT>(outs, ins, aff, len, accumulate),
+            (1, 4) if accumulate => tile1_k4::<NT, NT, true>(outs, ins, aff, len),
+            (1, 4) => tile1_k4::<NT, NT, false>(outs, ins, aff, len),
+            (1, 6) => tile1_kc6::<NT, NT>(outs, ins, aff, len, accumulate),
+            (1, 8) => tile1_kc8::<NT, NT>(outs, ins, aff, len, accumulate),
+            (1, 10) => tile1_kc10::<NT, NT>(outs, ins, aff, len, accumulate),
+            (1, 12) => tile1_kc12::<NT, NT>(outs, ins, aff, len, accumulate),
+            (2, 4) if accumulate => tile2_k4::<NT, NT, true>(outs, ins, aff, len),
+            (2, 4) => tile2_k4::<NT, NT, false>(outs, ins, aff, len),
+            (2, 6) => tile2_kc6::<NT, NT>(outs, ins, aff, len, accumulate),
+            (2, 8) => tile2_kc8::<NT, NT>(outs, ins, aff, len, accumulate),
+            (2, 10) => tile2_kc10::<NT, NT>(outs, ins, aff, len, accumulate),
+            (2, 12) => tile2_kc12::<NT, NT>(outs, ins, aff, len, accumulate),
+            (3, 4) => tile3_kc4::<NT, NT>(outs, ins, aff, len, accumulate),
+            (3, 6) => tile3_kc6::<NT, NT>(outs, ins, aff, len, accumulate),
+            (3, 8) => tile3_kc8::<NT, NT>(outs, ins, aff, len, accumulate),
+            (3, 10) => tile3_kc10::<NT, NT>(outs, ins, aff, len, accumulate),
+            (3, 12) => tile3_kc12::<NT, NT>(outs, ins, aff, len, accumulate),
+            (4, 4) => tile4_kc4::<NT, NT>(outs, ins, aff, len, accumulate),
+            (4, 6) => tile4_kc6::<NT, NT>(outs, ins, aff, len, accumulate),
+            (4, 8) => tile4_kc8::<NT, NT>(outs, ins, aff, len, accumulate),
+            (4, 10) => tile4_kc10::<NT, NT>(outs, ins, aff, len, accumulate),
+            (4, 12) => tile4_kc12::<NT, NT>(outs, ins, aff, len, accumulate),
             _ => unreachable!("kconst_tiles requires m <= 4, k <= 12"),
         }
     }
@@ -477,6 +953,12 @@ unsafe fn kconst_tiles<const NT: bool>(
 /// Generates a K-const tile kernel: fixed output row count (per macro),
 /// input loop fully unrolled over `$kp` pointers, 64-byte main blocks (2×
 /// unroll) plus at most one 32-byte block. Entries are `index: in_ptr`.
+/// With `PF` the main loop additionally prefetches every input row
+/// [`PF_DIST`] bytes ahead into L2 (`T1`) — engaged by the non-temporal
+/// dispatch (`PF = NT`), where the streamed working set defeats
+/// cross-iteration caching and the prefetch measured 16 MB single-thread
+/// encode 2.21 -> 1.66 ms; `PF = false` instantiations compile to the
+/// pre-Phase-5 loop.
 macro_rules! gfni_tile1_kc {
     ($name:ident, $kp:tt, $( $i:tt : $p:ident ),+ ) => {
         /// # Safety
@@ -485,7 +967,7 @@ macro_rules! gfni_tile1_kc {
         /// `1 × $kp` operand block; rows have at least `len` bytes (`len` a
         /// multiple of [`VW`]); inputs never alias outputs.
         #[target_feature(enable = "avx2,gfni")]
-        unsafe fn $name<const NT: bool>(
+        unsafe fn $name<const NT: bool, const PF: bool>(
             outs: *const *mut u8,
             ins: *const *const u8,
             aff: *const u64,
@@ -498,6 +980,9 @@ macro_rules! gfni_tile1_kc {
                 $( let $p = *ins.add($i); )+
                 let mut off = 0usize;
                 while off + 2 * VW <= len {
+                    if PF {
+                        $( _mm_prefetch::<_MM_HINT_T1>($p.wrapping_add(off + PF_DIST).cast()); )+
+                    }
                     let mut va;
                     let mut vb;
                     if accumulate {
@@ -544,7 +1029,7 @@ macro_rules! gfni_tile2_kc {
         /// As the `gfni_tile1_kc` kernels, with 2 output pointers and a
         /// `2 × $kp` operand block.
         #[target_feature(enable = "avx2,gfni")]
-        unsafe fn $name<const NT: bool>(
+        unsafe fn $name<const NT: bool, const PF: bool>(
             outs: *const *mut u8,
             ins: *const *const u8,
             aff: *const u64,
@@ -558,6 +1043,9 @@ macro_rules! gfni_tile2_kc {
                 $( let $p = *ins.add($i); )+
                 let mut off = 0usize;
                 while off + 2 * VW <= len {
+                    if PF {
+                        $( _mm_prefetch::<_MM_HINT_T1>($p.wrapping_add(off + PF_DIST).cast()); )+
+                    }
                     let mut va0;
                     let mut vb0;
                     let mut va1;
@@ -622,7 +1110,7 @@ macro_rules! gfni_tile3_kc {
         /// As the `gfni_tile1_kc` kernels, with 3 output pointers and a
         /// `3 × $kp` operand block.
         #[target_feature(enable = "avx2,gfni")]
-        unsafe fn $name<const NT: bool>(
+        unsafe fn $name<const NT: bool, const PF: bool>(
             outs: *const *mut u8,
             ins: *const *const u8,
             aff: *const u64,
@@ -637,6 +1125,9 @@ macro_rules! gfni_tile3_kc {
                 $( let $p = *ins.add($i); )+
                 let mut off = 0usize;
                 while off + 2 * VW <= len {
+                    if PF {
+                        $( _mm_prefetch::<_MM_HINT_T1>($p.wrapping_add(off + PF_DIST).cast()); )+
+                    }
                     let mut va0;
                     let mut vb0;
                     let mut va1;
@@ -717,7 +1208,7 @@ macro_rules! gfni_tile4_kc {
         /// As the `gfni_tile1_kc` kernels, with 4 output pointers and a
         /// `4 × $kp` operand block.
         #[target_feature(enable = "avx2,gfni")]
-        unsafe fn $name<const NT: bool>(
+        unsafe fn $name<const NT: bool, const PF: bool>(
             outs: *const *mut u8,
             ins: *const *const u8,
             aff: *const u64,
@@ -733,6 +1224,9 @@ macro_rules! gfni_tile4_kc {
                 $( let $p = *ins.add($i); )+
                 let mut off = 0usize;
                 while off + 2 * VW <= len {
+                    if PF {
+                        $( _mm_prefetch::<_MM_HINT_T1>($p.wrapping_add(off + PF_DIST).cast()); )+
+                    }
                     let mut va0;
                     let mut vb0;
                     let mut va1;
@@ -916,19 +1410,20 @@ unsafe fn out_major<const NT: bool>(
 }
 
 /// Fully hoisted 1-output × 4-input tile: 4 affine operands pinned in
-/// registers, 64-byte blocks.
+/// registers, 64-byte blocks. `PF`/`ACC` as on [`tile2_k4`].
 ///
 /// # Safety
 /// As [`tile2_k4`], with a single output row.
 #[target_feature(enable = "avx2,gfni")]
-unsafe fn tile1_k4<const NT: bool>(
+unsafe fn tile1_k4<const NT: bool, const PF: bool, const ACC: bool>(
     outs: *const *mut u8,
     ins: *const *const u8,
     aff: *const u64,
     len: usize,
-    accumulate: bool,
 ) {
-    // SAFETY: see the function contract.
+    // SAFETY: see the function contract. (Prefetch targets may exceed the
+    // rows: `wrapping_add` keeps the address computation defined and
+    // prefetch instructions never fault.)
     unsafe {
         let o0 = *outs;
         let p0 = *ins;
@@ -941,9 +1436,15 @@ unsafe fn tile1_k4<const NT: bool>(
         let m3 = _mm256_set1_epi64x(*aff.add(3) as i64);
         let mut off = 0usize;
         while off + 2 * VW <= len {
+            if PF {
+                _mm_prefetch::<_MM_HINT_T1>(p0.wrapping_add(off + PF_DIST).cast());
+                _mm_prefetch::<_MM_HINT_T1>(p1.wrapping_add(off + PF_DIST).cast());
+                _mm_prefetch::<_MM_HINT_T1>(p2.wrapping_add(off + PF_DIST).cast());
+                _mm_prefetch::<_MM_HINT_T1>(p3.wrapping_add(off + PF_DIST).cast());
+            }
             let mut va;
             let mut vb;
-            if accumulate {
+            if ACC {
                 va = _mm256_loadu_si256(o0.add(off).cast());
                 vb = _mm256_loadu_si256(o0.add(off + VW).cast());
             } else {
@@ -971,7 +1472,7 @@ unsafe fn tile1_k4<const NT: bool>(
             off += 2 * VW;
         }
         if off < len {
-            let mut va = if accumulate {
+            let mut va = if ACC {
                 _mm256_loadu_si256(o0.add(off).cast())
             } else {
                 _mm256_setzero_si256()
@@ -991,7 +1492,10 @@ unsafe fn tile1_k4<const NT: bool>(
 
 /// Fully hoisted 2-output × 4-input tile (the 4+2 marquee shape): all 8
 /// affine operands pinned in registers across the block loop, 64-byte
-/// blocks.
+/// blocks. `PF` as in the K-const macros; `ACC` lifts the accumulate flag
+/// to a compile-time constant — the runtime branch re-read the flag from
+/// the stack every block iteration, measurable on the ~130 ns 4 KB rows
+/// (PLAN.md 5A).
 ///
 /// # Safety
 /// avx2+gfni present; `outs` holds 2 valid distinct output pointers, `ins`
@@ -999,14 +1503,15 @@ unsafe fn tile1_k4<const NT: bool>(
 /// operand block (stride 4); rows have at least `len` bytes; inputs never
 /// alias outputs.
 #[target_feature(enable = "avx2,gfni")]
-unsafe fn tile2_k4<const NT: bool>(
+unsafe fn tile2_k4<const NT: bool, const PF: bool, const ACC: bool>(
     outs: *const *mut u8,
     ins: *const *const u8,
     aff: *const u64,
     len: usize,
-    accumulate: bool,
 ) {
-    // SAFETY: see the function contract.
+    // SAFETY: see the function contract. (Prefetch targets may exceed the
+    // rows: `wrapping_add` keeps the address computation defined and
+    // prefetch instructions never fault.)
     unsafe {
         let o0 = *outs;
         let o1 = *outs.add(1);
@@ -1024,11 +1529,17 @@ unsafe fn tile2_k4<const NT: bool>(
         let m13 = _mm256_set1_epi64x(*aff.add(7) as i64);
         let mut off = 0usize;
         while off + 2 * VW <= len {
+            if PF {
+                _mm_prefetch::<_MM_HINT_T1>(p0.wrapping_add(off + PF_DIST).cast());
+                _mm_prefetch::<_MM_HINT_T1>(p1.wrapping_add(off + PF_DIST).cast());
+                _mm_prefetch::<_MM_HINT_T1>(p2.wrapping_add(off + PF_DIST).cast());
+                _mm_prefetch::<_MM_HINT_T1>(p3.wrapping_add(off + PF_DIST).cast());
+            }
             let mut va0;
             let mut vb0;
             let mut va1;
             let mut vb1;
-            if accumulate {
+            if ACC {
                 va0 = _mm256_loadu_si256(o0.add(off).cast());
                 vb0 = _mm256_loadu_si256(o0.add(off + VW).cast());
                 va1 = _mm256_loadu_si256(o1.add(off).cast());
@@ -1072,7 +1583,7 @@ unsafe fn tile2_k4<const NT: bool>(
         if off < len {
             let mut va0;
             let mut va1;
-            if accumulate {
+            if ACC {
                 va0 = _mm256_loadu_si256(o0.add(off).cast());
                 va1 = _mm256_loadu_si256(o1.add(off).cast());
             } else {
