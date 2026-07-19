@@ -32,8 +32,9 @@
 //! global pool and Go's scheduler threads). They hold no locks while
 //! parked, own only their (256 KiB) stacks, and consume no CPU once
 //! parked (a worker with nothing to do spins for a bounded
-//! [`SPIN_ROUNDS`] window — tens of microseconds — watching for the next
-//! operation before it parks), so process exit is benign whether workers
+//! [`SPIN_ROUNDS`] window — a few milliseconds, yielding its core to any
+//! other runnable thread — watching for the next operation before it
+//! parks), so process exit is benign whether workers
 //! are parked or mid-spin. Under Miri the pool is not used at all (scoped
 //! threads instead, see [`execute`]), so the suite stays leak-check clean.
 //!
@@ -333,16 +334,30 @@ fn execute_scoped(threads: usize, chunks: usize, run: &(dyn Fn(usize) + Sync)) {
     });
 }
 
-/// How many workers the submitter unparks itself; the rest are woken by a
-/// fan-out (each newly participating worker unparks up to
-/// [`FANOUT_WORKER`] more, budgeted by `Job::slots`). Unparks are ~1-2 µs
-/// futex syscalls, so a 24-thread operation woken by the submitter alone
-/// would spend ~35 µs before its first byte of work; the fan-out reaches
-/// full width in ~3 waves instead.
-const FANOUT_SUBMIT: usize = 4;
-
 /// Peers a worker unparks when it starts on a job that still has both
-/// unclaimed chunks and worker slots (see [`FANOUT_SUBMIT`]).
+/// unclaimed chunks and worker slots — a mop-up wave for workers that
+/// registered as idle after the submitter's direct wake drained the idle
+/// list (PLAN.md Phase 6 R3).
+///
+/// The submitter itself unparks every needed idle worker directly in one
+/// wave (up to `threads - 1`), NOT a small first wave fanned out through
+/// the woken workers. The fan-out tree looked cheaper in wall-clock
+/// syscall terms (unparks are ~1-2 µs futex calls, so 23 of them cost
+/// ~35 µs of submit latency), but on an idle machine the woken cores must
+/// first leave their idle states before a fanned-out worker can wake
+/// anyone else, and that serializes the deep-idle exit latency across the
+/// tree's levels. Measured on the reference box (cpuidle exit latencies:
+/// C1 1 µs, C2 127 µs, C3 1048 µs): the default-mode 50+20 @ 256 KB
+/// encode — 16 chunks on 16 threads — ran at 251-283 µs medians in
+/// processes whose wakes found warm cores, but 422-907 µs (worst
+/// observed ~2 ms, near the 1.4 ms serial time: the caller computing
+/// nearly alone) whenever the governor had put the worker cores into
+/// C2/C3. Capping exit latency via /dev/cpu_dma_latency = 5 µs removed
+/// the tail entirely (10/10 processes at 239-272 µs), pinning the cause
+/// on idle-state exit latency rather than the scheduler or the pool
+/// protocol. One direct wave lets every cold core start its idle-state
+/// exit in parallel, so a cold operation pays ~one exit latency instead
+/// of one per fan-out level.
 const FANOUT_WORKER: usize = 2;
 
 /// One submitted parallel operation. Lives on the submitting thread's
@@ -422,12 +437,39 @@ struct Pool {
 
 /// Bounded busy-wait rounds (one `spin_loop` hint each) a worker invests
 /// watching [`Pool::epoch`] before parking, and a submitter invests
-/// watching its completion gate before parking. Rounds are ~1-2 ns, so
-/// the window is a few tens of microseconds — enough to bridge the
-/// inter-iteration gap of a hot encode/reconstruct loop, small enough
-/// that a one-shot caller's workers burn negligible idle CPU after the
-/// operation before parking for good.
-const SPIN_ROUNDS: usize = 16 * 1024;
+/// watching its completion gate before parking. A round is one
+/// `spin_loop` (PAUSE) plus an `Acquire` load and compare, with a
+/// `yield_now` every 4096th round; on the reference box that measures
+/// ~8 ns per round on a P-core and ~17 ns on an E-core, so 256 Ki rounds
+/// is a ~2.0-4.4 ms window.
+///
+/// The window must bridge the gap between CONSECUTIVE parallel
+/// operations of a caller loop, not just the sub-microsecond dispatch
+/// gap: a worker whose chunks finish early waits up to a whole
+/// operation's tail (hundreds of microseconds at the 256 KB-1 MB gate
+/// configs) before the next submission. The previous few-tens-of-µs
+/// window (16 Ki rounds) let those workers park mid-loop, and on an idle
+/// box parking is what hands the core to the cpuidle governor: once it
+/// chose C2/C3 (127 µs / 1048 µs exit latency on the reference box), the
+/// next operation's wake paid that latency and the caller ran the chunks
+/// nearly alone — the PLAN.md Phase 6 R3 tail (50+20 @ 256 KB default
+/// encode medians 422-907 µs vs the 251-283 µs warm band; capping exit
+/// latency via /dev/cpu_dma_latency removed the tail, see
+/// [`FANOUT_WORKER`]). At ~2-4 ms the window covers the inter-operation
+/// gaps of every gate config's loop, so steady-state wakes stay on the
+/// epoch-watch path (no futex, no idle-state exit at all). While a caller
+/// loop is active a worker not participating in the current operation
+/// re-arms the window on every submission (each epoch bump ends its spin,
+/// it rescans, finds no free slots, re-registers idle and spins afresh),
+/// so non-participating workers effectively spin for the burst's lifetime
+/// — but always yielding (see [`Pool::worker_main`]), so they never deny a
+/// runnable straggler its core. The one-shot tail is after a caller's LAST
+/// operation: up to `available_parallelism() - 1` workers spin out the
+/// window one final time (~50-100 core-milliseconds aggregate worst case
+/// on the 24-CPU reference box: 23 workers × the 2-4.4 ms window) and then
+/// park for good; a serial phase or an idle codec burns nothing
+/// thereafter.
+const SPIN_ROUNDS: usize = 256 * 1024;
 
 impl Pool {
     /// The lazily created global pool; workers are spawned on the first
@@ -475,9 +517,17 @@ impl Pool {
             panicked: AtomicBool::new(false),
             waiter: thread::current(),
         };
-        // Unpark a first wave of workers; they fan the wakeup out to the
-        // rest (see FANOUT_SUBMIT) while this thread gets to work.
-        let wake_target = (threads - 1).min(chunks - 1).min(FANOUT_SUBMIT);
+        // Unpark every idle worker this operation can use, in one direct
+        // wave (drained most-recently-parked first — the cores most likely
+        // to still be in a shallow idle state). On an idle machine the
+        // woken cores leave their idle states in parallel, which is the
+        // point: fanning the wake out through the first few woken workers
+        // serialized the deep-idle exit latency across tree levels and
+        // produced the near-serial R3 tail (see [`FANOUT_WORKER`] for the
+        // measurements). The unpark syscalls cost ~1-2 µs each, paid after
+        // the queue lock is dropped; [`FANOUT_WORKER`] remains as a mop-up
+        // for workers that go idle after this drain.
+        let wake_target = (threads - 1).min(chunks - 1);
         let mut wake: Vec<Thread> = Vec::with_capacity(wake_target);
         {
             let mut st = self.lock();
@@ -504,11 +554,19 @@ impl Pool {
         // a short spin (the stragglers are usually microseconds away),
         // then parking. A stale unpark token from a previous operation
         // makes the first park return spuriously; the loop re-checks.
+        // Yield every 4096 rounds for the same reason as the worker spin
+        // (see `worker_main`): this gate waits on the very straggler
+        // workers that still need a core, so a non-yielding submitter spin
+        // would delay the stragglers it is waiting for; `yield_now` cedes
+        // to them and returns immediately when the runqueue is empty.
         let mut spins = 0;
         while job.pending.load(Ordering::Acquire) != 0 {
             if spins < SPIN_ROUNDS {
                 spins += 1;
                 core::hint::spin_loop();
+                if spins % 4096 == 0 {
+                    thread::yield_now();
+                }
             } else {
                 thread::park();
             }
@@ -573,7 +631,7 @@ impl Pool {
                         continue;
                     }
                     job.slots.store(slots - 1, Ordering::Relaxed);
-                    // Fan the wakeup out (see FANOUT_SUBMIT): unpark up to
+                    // Mop-up fan-out (see FANOUT_WORKER): unpark up to
                     // FANOUT_WORKER parked peers while further slots and
                     // unclaimed chunks remain; handles are popped under
                     // the lock, unparked after it.
@@ -619,11 +677,34 @@ impl Pool {
                     // rescan. Registration in `idle` already happened, so
                     // a submitter may unpark us mid-spin — that just
                     // leaves a token making a later park return instantly.
+                    //
+                    // Yield every 4096 rounds. The spin is a PAUSE loop that
+                    // never idles the core — that is the whole point: it
+                    // keeps the cpuidle governor out so the next operation
+                    // pays no C-state exit latency. But when this process
+                    // does NOT own the machine (other tenants, or several
+                    // codec processes oversubscribing the cores), a spinner
+                    // that never yields holds its core through a full
+                    // scheduler slice while another runnable thread — which
+                    // may be a straggler worker of this very operation —
+                    // waits behind it, inflating tail latency. `yield_now`
+                    // cedes the core when another thread is runnable and
+                    // returns immediately when none is (the single-process
+                    // common case: empty runqueue, the core stays hot, no
+                    // C-state). Net effect: graceful degradation under
+                    // oversubscription at no measurable single-process cost.
+                    // (Oversubscription latency is still bounded by
+                    // total-work / cores like any all-cores pool; the yield
+                    // only trims the scheduler-slice tail on top of that
+                    // floor, it does not remove it.)
                     let seen = self.epoch.load(Ordering::Acquire);
                     let mut spins = 0;
                     while spins < SPIN_ROUNDS && self.epoch.load(Ordering::Acquire) == seen {
                         core::hint::spin_loop();
                         spins += 1;
+                        if spins % 4096 == 0 {
+                            thread::yield_now();
+                        }
                     }
                     if spins == SPIN_ROUNDS {
                         thread::park();
