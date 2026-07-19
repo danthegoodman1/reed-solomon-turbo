@@ -24,7 +24,8 @@ everything.
 - **Beats Go's `klauspost/reedsolomon`** single-process on every configuration
   measured by the project gate (40 / 40, median-of-3); see
   [Performance](#performance) for the numbers and the caveats (naive
-  small-shard allocation, many-process oversubscription).
+  small-shard allocation, Apple Silicon high-parity encode, many-process
+  oversubscription).
 - Dual-licensed **MIT OR Apache-2.0**. MSRV **1.89**.
 
 ## Install
@@ -194,6 +195,31 @@ on every cell in that layout too (default mode; median of three):
 > wins the 4 KB cell (the staggered 4 KB encode wins outright at 123 ns vs
 > 133 ns); the naive 4 KB row carries a ratified ≤ 1.10x allowance for that
 > min-level near-tie rather than a strict-win requirement.
+
+### Apple Silicon (aarch64 / NEON)
+
+The gate above is the x86 reference box. On an M3 Max (NEON; Apple Silicon has
+no GFNI), across three `./compare/run.sh` runs turbo wins **39 of 40** cells —
+every single-threaded cell and every default-mode cell but one. Representative
+default-mode, pooled-layout medians (turbo vs Go `klauspost/reedsolomon`):
+
+| Config (data+parity @ shard) | Op | turbo | Go | turbo faster |
+| --- | --- | --- | --- | --- |
+| 4+2 @ 4 KB | encode | 583 ns | 1.92 µs | 3.3x |
+| 4+2 @ 16 MB | encode | 726 µs | 1.047 ms | 1.44x |
+| 10+4 @ 1 MB | encode | 117 µs | 155 µs | 1.32x |
+| 10+30 @ 1 MB | encode | 540 µs | 781 µs | 1.45x |
+| 50+20 @ 256 KB | reconstruct | 110 µs | 138 µs | 1.25x |
+
+The one cell turbo does not win on the median is **50+20 @ 256 KB encode in
+default mode** (~1.1–1.2x behind Go across the three runs). It is the most
+compute-heavy config — 1000 GF products per byte, and without GFNI the NEON
+kernel leans on table lookups — and the gap is scheduling variance, not kernel
+speed: turbo's *minimum* on that cell beats Go's in every run (~585 µs vs
+~610 µs), and single-threaded (`with_max_threads(1)`) turbo wins it outright.
+The pool's wake/scheduling constants are tuned for the x86 reference box and do
+not yet account for Apple Silicon's performance/efficiency-core split. Run
+`./compare/run.sh` on your own machine for local numbers.
 
 ### Multi-process
 
