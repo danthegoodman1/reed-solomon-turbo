@@ -18,7 +18,7 @@ everything.
 - **Allocation-free hot paths.** All methods take `&self` and are thread-safe.
 - **Beats Go's `klauspost/reedsolomon`** single-process on every configuration
   measured by the project gate (40 / 40, median-of-3); see
-  [Performance](#performance) for the numbers and the honest caveats (naive
+  [Performance](#performance) for the numbers and the caveats (naive
   small-shard allocation, many-process oversubscription).
 - Dual-licensed **MIT OR Apache-2.0**. MSRV **1.89**.
 
@@ -128,7 +128,7 @@ at construction and is not part of the stable API.
 
 ## Performance
 
-**The honest story.** In the realistic single-process case — one codec using
+In the realistic single-process case — one codec using
 the machine — `reed-solomon-turbo` beats Go's `klauspost/reedsolomon`
 decisively. The pre-registered project gate (per-cell **median of three** full
 benchmark runs on the reference box: Arrow Lake, 24 cores, AVX2+GFNI, no
@@ -136,7 +136,7 @@ AVX-512) is **40 / 40 strict single-process wins** vs Go, across both shard
 layouts, both threading modes, and encode + reconstruct.
 
 We do **not** claim turbo beats Go on every possible scenario; the many-process
-oversubscription caveat below is real and stated plainly.
+oversubscription caveat below applies.
 
 ### Single-process, default (automatic threading), pooled shard layout
 
@@ -195,7 +195,7 @@ on every cell in that layout too (default mode; median of three):
 Run as many independent codec processes, turbo **wins the median at every
 concurrency level tested** (1, 4, and 12 processes).
 
-> **Heavy-oversubscription caveat (stated plainly).** When *more* all-core
+> **Heavy-oversubscription caveat.** When *more* all-core
 > codec processes run than the machine has cores, **both** turbo and Go are
 > bounded by the same total-work-over-cores floor, and latency rises into the
 > multiple-millisecond range. There, Go's goroutine scheduler has the shorter

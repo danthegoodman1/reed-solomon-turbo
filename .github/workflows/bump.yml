@@ -183,7 +183,7 @@ jobs:
     if: needs.bump.outputs.release == 'true'
     permissions:
       id-token: write
-      contents: read
+      contents: write
     uses: ./.github/workflows/release.yml
     with:
       ref: ${{ needs.bump.outputs.tag }}
