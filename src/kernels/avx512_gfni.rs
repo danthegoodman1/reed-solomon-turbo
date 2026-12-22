@@ -36,7 +36,7 @@
 use core::arch::x86_64::*;
 use core::mem::MaybeUninit;
 
-use super::MAX_ROWS;
+use super::{MAX_ROWS, align_frame};
 use crate::gf::GFNI_AFFINE;
 
 /// Vector width in bytes.
@@ -132,6 +132,7 @@ unsafe fn vector_pass(
     accumulate: bool,
     len: usize,
 ) {
+    align_frame::<__m512i>();
     let k = inputs.len();
     let m = outputs.len();
     // Raw input pointer table; only entries `..k` (plus the few padding

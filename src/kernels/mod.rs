@@ -53,6 +53,20 @@ fn strip_len(rows: usize) -> usize {
     strip_len_ws(rows, STRIP_WS)
 }
 
+/// Aligns the calling function's stack frame for vectors of type `V`.
+///
+/// Call it first in any kernel that holds more vectors than there are
+/// registers. The compiler keeps the rest on the stack, in slots only 16-byte
+/// aligned unless the frame holds an aligned local. Where the frame crosses a
+/// page, such a slot can straddle the boundary, and every pass of the hot loop
+/// then pays for page-split loads and stores: up to 2.3x on whole operations,
+/// at 3-6% of stack positions. Aligned slots never straddle.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn align_frame<V>() {
+    core::hint::black_box(&mut core::mem::MaybeUninit::<V>::uninit());
+}
+
 /// Selectable kernel implementation level.
 ///
 /// Not part of the supported public API (hence `#[doc(hidden)]`; may change

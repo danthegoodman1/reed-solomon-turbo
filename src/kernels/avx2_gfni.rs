@@ -63,7 +63,7 @@
 use core::arch::x86_64::*;
 use core::mem::MaybeUninit;
 
-use super::{MAX_ROWS, strip_len, strip_len_ws};
+use super::{MAX_ROWS, align_frame, strip_len, strip_len_ws};
 use crate::gf::GFNI_AFFINE;
 
 /// Vector width in bytes.
@@ -243,6 +243,7 @@ pub(crate) unsafe fn encode_marquee(
     inputs: &[&[u8]],
     coeffs: &[u8],
 ) {
+    align_frame::<__m256i>();
     let len = super::assert_shapes(outputs, inputs, coeffs);
     let k = inputs.len();
     let m = outputs.len();
@@ -476,6 +477,7 @@ unsafe fn vector_pass(
     nt: bool,
     robust: bool,
 ) {
+    align_frame::<__m256i>();
     let k = inputs.len();
     // Raw input pointer table; only entries `..k` (plus the few padding
     // slots a specialization writes itself) are ever initialized and read.
@@ -593,6 +595,7 @@ unsafe fn strip_tiles<const NT: bool>(
     len: usize,
     batch: usize,
 ) {
+    align_frame::<__m256i>();
     // SAFETY: pointer tables sized by the module invariants; see contract.
     unsafe {
         let m = outputs.len();
@@ -1025,6 +1028,7 @@ macro_rules! gfni_tile2_kc {
             len: usize,
             accumulate: bool,
         ) {
+            align_frame::<__m256i>();
             // SAFETY: see the function contract.
             unsafe {
                 let o0 = *outs;
@@ -1106,6 +1110,7 @@ macro_rules! gfni_tile3_kc {
             len: usize,
             accumulate: bool,
         ) {
+            align_frame::<__m256i>();
             // SAFETY: see the function contract.
             unsafe {
                 let o0 = *outs;
@@ -1204,6 +1209,7 @@ macro_rules! gfni_tile4_kc {
             len: usize,
             accumulate: bool,
         ) {
+            align_frame::<__m256i>();
             // SAFETY: see the function contract.
             unsafe {
                 let o0 = *outs;
