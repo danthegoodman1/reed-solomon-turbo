@@ -24,7 +24,7 @@
 use core::arch::x86_64::*;
 use core::mem::MaybeUninit;
 
-use super::MAX_ROWS;
+use super::{MAX_ROWS, align_frame};
 use crate::gf::{MUL_HI, MUL_LO};
 
 /// Vector width in bytes.
@@ -182,6 +182,7 @@ unsafe fn out_major(
     accumulate: bool,
     len: usize,
 ) {
+    align_frame::<__m256i>();
     // SAFETY: pointer tables sized by the module invariants; see contract.
     unsafe {
         let k = inputs.len();
