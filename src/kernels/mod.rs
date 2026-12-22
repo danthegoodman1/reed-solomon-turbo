@@ -12,6 +12,7 @@
 //! (`KernelKind::select` and `ReedSolomon::new_with_kernel`) verify before a
 //! `KernelKind` can ever be stored in a codec.
 
+mod fft;
 pub(crate) mod scalar;
 
 #[cfg(target_arch = "x86_64")]

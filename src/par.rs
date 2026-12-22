@@ -40,7 +40,7 @@
 //!
 //! ## Soundness of the lifetime erasure (this module's `unsafe`)
 //! [`execute`] hands workers a raw pointer to a caller-stack closure and
-//! [`mul_add_rows_parallel`] hands the closure raw pointers into the output
+//! [`split_rows`] hands the closure raw pointers into the output
 //! rows. Both are sound for the same reason `std::thread::scope` is: the
 //! submitting call **does not return until every chunk has completed**
 //! (`Job::pending == 0`), so no worker can observe either pointer after the
@@ -99,7 +99,7 @@ const STREAM_THREADS: usize = 8;
 /// Thread cap for an operation whose rows come from DRAM. Threads beyond the
 /// point where memory bandwidth saturates only pay off when each byte also
 /// carries a lot of arithmetic, so the cap grows with the GF products per
-/// touched byte, `k·m / (k + m)`. Measured on the Arrow Lake reference box
+/// touched byte, `products / rows`. Measured on the Arrow Lake reference box
 /// (24 cores), median ms:
 ///
 /// | Shape | products/byte | 8 threads | 16 | 24 |
@@ -112,14 +112,14 @@ const STREAM_THREADS: usize = 8;
 ///
 /// Narrow shapes gain at most ~12% from three times the cores, so they stay
 /// at the floor and leave the rest of the machine free.
-fn stream_threads(inputs: usize, outputs: usize) -> usize {
-    STREAM_THREADS.max(2 * inputs * outputs / (inputs + outputs))
+fn stream_threads(rows: usize, products: usize) -> usize {
+    STREAM_THREADS.max(2 * products / rows)
 }
 
-/// Worker stack size. Kernel frames are small and allocation-free (row
-/// pointer tables ≤ 4 KiB, per-tile operand tables ≤ 20 KiB, verify's 1 KiB
-/// stack buffer); 256 KiB leaves an order-of-magnitude margin.
-const WORKER_STACK: usize = 256 << 10;
+/// Worker stack size. The largest frames belong to an FFT verify: 128 KiB of
+/// scratch rows, a 32 KiB parity buffer and a few 4 KiB row tables. Untouched
+/// stack pages cost only address space.
+const WORKER_STACK: usize = 512 << 10;
 
 /// `std::thread::available_parallelism`, resolved once (it is a syscall on
 /// Linux). Under Miri: a fixed small value, because Miri reports one CPU by
@@ -154,21 +154,22 @@ impl Plan {
     };
 }
 
-/// Cost model for one row operation: `len × (k + m + k·m/4)` — the touched
-/// bytes (`(k+m)·len` streamed) plus the compute term (`k·m·len` per-pair
-/// GF products, measured ~4× cheaper per byte than a streamed byte on the
-/// reference box: 4+2 @ 16 MB runs ~43 GB/s of touched bytes while 50+20
-/// encode runs ~188 GB/s of product bytes).
-fn cost(inputs: usize, outputs: usize, len: usize) -> usize {
-    len.saturating_mul(inputs + outputs + (inputs * outputs) / 4)
+/// Cost model for one row operation over `rows` rows of `len` bytes:
+/// `len × (rows + products/4)` — the touched bytes plus the compute term
+/// (`products` GF products per byte position, each measured ~4× cheaper than
+/// a streamed byte on the reference box: 4+2 @ 16 MB runs ~43 GB/s of touched
+/// bytes while 50+20 encode runs ~188 GB/s of product bytes).
+fn cost(rows: usize, products: usize, len: usize) -> usize {
+    len.saturating_mul(rows + products / 4)
 }
 
-/// Decides the execution shape for a row operation of `inputs × outputs`
-/// rows over `len` bytes under the codec's thread cap. Serial whenever the
+/// Decides the execution shape for a row operation touching `rows` rows of
+/// `len` bytes, with `products` GF products per byte position (inputs ×
+/// outputs for the matrix, `KernelKind::fft_products` for the FFT), under the codec's thread cap. Serial whenever the
 /// cap or the length (fewer than two [`MIN_CHUNK`] chunks) or the cost
 /// model (fewer than two [`WORK_GRAIN`] grains) says a second thread does
 /// not pay for itself.
-pub(crate) fn plan(inputs: usize, outputs: usize, len: usize, max_threads: usize) -> Plan {
+pub(crate) fn plan(rows: usize, products: usize, len: usize, max_threads: usize) -> Plan {
     if max_threads <= 1 {
         return Plan::SERIAL;
     }
@@ -176,13 +177,13 @@ pub(crate) fn plan(inputs: usize, outputs: usize, len: usize, max_threads: usize
     if max_chunks <= 1 {
         return Plan::SERIAL;
     }
-    let by_work = cost(inputs, outputs, len) / WORK_GRAIN;
+    let by_work = cost(rows, products, len) / WORK_GRAIN;
     if by_work <= 1 {
         return Plan::SERIAL;
     }
-    let touched = (inputs + outputs).saturating_mul(len);
+    let touched = rows.saturating_mul(len);
     let stream_cap = if touched >= STREAM_WS {
-        stream_threads(inputs, outputs)
+        stream_threads(rows, products)
     } else {
         usize::MAX
     };
@@ -240,21 +241,20 @@ fn debug_assert_chunks_partition(len: usize, chunks: usize) {
 
 /// Raw output-row base pointer that may cross to worker threads. Safety of
 /// every dereference is argued at the use site in
-/// [`mul_add_rows_parallel`]; the wrapper exists only to grant `Send`/
+/// [`split_rows`]; the wrapper exists only to grant `Send`/
 /// `Sync` to the pointer value itself.
 #[derive(Clone, Copy)]
 struct OutPtr(*mut u8);
 // SAFETY: sending/sharing the pointer value is safe; dereferences are
 // governed by the disjoint-chunk + completion-before-return contract in
-// `mul_add_rows_parallel`.
+// `split_rows`.
 unsafe impl Send for OutPtr {}
 // SAFETY: as above.
 unsafe impl Sync for OutPtr {}
 
-/// The parallel form of [`KernelKind::mul_add_rows`]: splits the byte range
-/// per `plan` and runs the kernel on each chunk's sub-slices, on the caller
-/// plus pool workers. Byte-for-byte identical to the serial call (kernels
-/// are exact at every length/alignment; PLAN.md layer 6 asserts identity).
+/// The parallel form of [`KernelKind::mul_add_rows`], byte-for-byte identical
+/// to the serial call (kernels are exact at every length/alignment; PLAN.md
+/// layer 6 asserts identity).
 ///
 /// The NT-store working-set hint passed down is the **whole operation's**
 /// `(inputs + outputs) × len`, not the chunk's — see
@@ -267,16 +267,30 @@ pub(crate) fn mul_add_rows_parallel(
     accumulate: bool,
     plan: Plan,
 ) {
+    let total_ws = (inputs.len() + outputs.len()).saturating_mul(outputs[0].len());
+    split_rows(outputs, inputs, plan, &|outputs, inputs| {
+        kernel.mul_add_rows_span(outputs, inputs, coeffs, accumulate, Some(total_ws));
+    });
+}
+
+/// A row operation on `(outputs, inputs)`.
+type RowFn<'a> = dyn Fn(&mut [&mut [u8]], &[&[u8]]) + Sync + 'a;
+
+/// Splits the rows' byte range per `plan` and calls `run(outputs, inputs)`
+/// with each chunk's sub-slices, on the caller plus pool workers. `run` must
+/// compute each byte position from that position alone, so that the split does
+/// not change the result.
+pub(crate) fn split_rows(outputs: &mut [&mut [u8]], inputs: &[&[u8]], plan: Plan, run: &RowFn<'_>) {
     let len = outputs[0].len();
+    assert!(outputs.iter().all(|o| o.len() == len));
     debug_assert!(plan.threads > 1 && plan.chunks > 1);
     debug_assert_chunks_partition(len, plan.chunks);
-    let total_ws = (inputs.len() + outputs.len()).saturating_mul(len);
     let mut outs: RowVec<OutPtr> = RowVec::new();
     for o in outputs.iter_mut() {
         outs.push(OutPtr(o.as_mut_ptr()));
     }
     let outs = outs; // shared from here on
-    let run = |c: usize| {
+    let run_chunk = |c: usize| {
         let (start, end) = chunk_range(len, plan.chunks, c);
         let mut chunk_out: RowVec<&mut [u8]> = RowVec::new();
         for p in outs.as_slice() {
@@ -292,15 +306,9 @@ pub(crate) fn mul_add_rows_parallel(
         for r in inputs {
             chunk_in.push(&r[start..end]);
         }
-        kernel.mul_add_rows_span(
-            chunk_out.as_mut_slice(),
-            chunk_in.as_slice(),
-            coeffs,
-            accumulate,
-            Some(total_ws),
-        );
+        run(chunk_out.as_mut_slice(), chunk_in.as_slice());
     };
-    execute(plan.threads, plan.chunks, &run);
+    execute(plan.threads, plan.chunks, &run_chunk);
 }
 
 /// Runs `run(0) .. run(chunks - 1)`, each exactly once, distributed over
@@ -856,15 +864,15 @@ mod tests {
         // the production constants only — under Miri the thresholds are
         // deliberately shrunk so tiny operations *do* parallelize.
         #[cfg(not(miri))]
-        assert_eq!(plan(4, 2, 4 << 10, usize::MAX), Plan::SERIAL);
+        assert_eq!(plan(6, 8, 4 << 10, usize::MAX), Plan::SERIAL);
         #[cfg(miri)]
-        assert!(plan(4, 2, 4 << 10, usize::MAX).threads > 1);
+        assert!(plan(6, 8, 4 << 10, usize::MAX).threads > 1);
         // Cap of one forces serial at any size.
-        assert_eq!(plan(4, 2, 64 << 20, 1), Plan::SERIAL);
+        assert_eq!(plan(6, 8, 64 << 20, 1), Plan::SERIAL);
         // Too short to form two MIN_CHUNK chunks: serial even when the
         // cost model would parallelize.
         assert_eq!(
-            plan(128, 128, MIN_CHUNK + MIN_CHUNK / 2, usize::MAX),
+            plan(256, 16384, MIN_CHUNK + MIN_CHUNK / 2, usize::MAX),
             Plan::SERIAL
         );
     }
@@ -872,11 +880,11 @@ mod tests {
     #[test]
     fn plan_caps_apply() {
         let avail = available_parallelism();
-        let p = plan(4, 2, 16 << 20, usize::MAX);
+        let p = plan(6, 8, 16 << 20, usize::MAX);
         assert!(p.threads <= avail);
         assert!(p.chunks <= (16 << 20) / MIN_CHUNK);
         assert!(p.threads <= p.chunks);
-        let capped = plan(4, 2, 16 << 20, 2);
+        let capped = plan(6, 8, 16 << 20, 2);
         assert!(capped.threads <= 2);
     }
 
@@ -886,11 +894,11 @@ mod tests {
     #[cfg(not(miri))]
     fn stream_cap_grows_with_compute() {
         let avail = available_parallelism();
-        let narrow = plan(4, 2, 16 << 20, usize::MAX);
+        let narrow = plan(6, 8, 16 << 20, usize::MAX);
         assert_eq!(narrow.threads, STREAM_THREADS.min(avail));
-        let wide = plan(128, 128, 1 << 20, usize::MAX);
+        let wide = plan(256, 16384, 1 << 20, usize::MAX);
         assert_eq!(wide.threads, 64.min(avail));
-        assert_eq!(plan(128, 128, 1 << 20, 3).threads, 3.min(avail));
+        assert_eq!(plan(256, 16384, 1 << 20, 3).threads, 3.min(avail));
     }
 
     #[test]

@@ -154,14 +154,12 @@ pub(crate) static MUL_LO: [[u8; 16]; 256] = NIBBLES.0;
 pub(crate) static MUL_HI: [[u8; 16]; 256] = NIBBLES.1;
 
 /// GF(2^8) product via the compile-time table.
-#[cfg(test)]
 #[inline]
 pub(crate) fn mul(a: u8, b: u8) -> u8 {
     MUL[a as usize][b as usize]
 }
 
 /// Multiplicative inverse. `a` must be nonzero.
-#[cfg(test)]
 #[inline]
 pub(crate) fn inv(a: u8) -> u8 {
     debug_assert_ne!(a, 0, "zero has no inverse");

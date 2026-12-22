@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
+use crate::fft::Program;
 use crate::kernels::{EncPlan, KernelKind, RowVec};
 use crate::matrix::{self, Matrix};
 use crate::par;
@@ -32,9 +33,12 @@ const VERIFY_CHUNK: usize = 4096;
 
 /// Parity rows recomputed per verify kernel call ([`VERIFY_CHUNK`] bytes
 /// each); matches the widest K-const tile family so grouped calls stay on
-/// the fully unrolled kernels, and bounds the stack buffer at 16 KiB
-/// (worker stacks are 256 KiB).
+/// the fully unrolled kernels, and bounds the stack buffer at 16 KiB.
 const VERIFY_GROUP: usize = 4;
+
+/// Stack buffer for the parity an FFT verify recomputes. The FFT produces
+/// every parity row at once, so each step covers as many positions as fit.
+const VERIFY_FFT_BUF: usize = 32 << 10;
 
 const EMPTY: &[u8] = &[];
 
@@ -80,6 +84,24 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// How a codec computes parity; see [`ReedSolomon::with_algorithm`].
+///
+/// Every algorithm produces the same bytes, so this affects speed only.
+/// Shards written under one setting verify and reconstruct under any other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Algorithm {
+    /// Pick the faster algorithm for the shard counts and SIMD level.
+    #[default]
+    Auto,
+    /// Multiply by the coefficient matrix: one GF product per (input, output)
+    /// pair. Fastest for narrow codes.
+    Matrix,
+    /// Additive FFT: about `n·log2 n` products for `n` shards. Fastest for
+    /// wide codes.
+    Fft,
+}
 
 /// 256-bit bitmap of which shard indices are present; the decode-plan cache
 /// key. The decode plan is a pure function of this bitmap (plus the encoder
@@ -148,6 +170,10 @@ pub struct ReedSolomon {
     /// of the fixed encode coefficient block, consumed by the serial
     /// encode path.
     enc_plan: EncPlan,
+    /// The configured algorithm; see [`with_algorithm`](Self::with_algorithm).
+    algorithm: Algorithm,
+    /// The encode FFT, when `algorithm` selects it for this shape.
+    enc_fft: Option<Program>,
     /// Cap on threads per operation, caller included (`usize::MAX` = no
     /// cap beyond auto sizing); see [`with_max_threads`](Self::with_max_threads).
     max_threads: usize,
@@ -213,15 +239,60 @@ impl ReedSolomon {
         let matrix = matrix::systematic(data, total);
         debug_assert!(matrix.row_count() == total && matrix.col_count() == data);
         let enc_plan = kernel.encode_plan(matrix.row_block(data, total), data, parity);
-        Ok(ReedSolomon {
+        let codec = ReedSolomon {
             data_shards: data,
             parity_shards: parity,
             matrix,
             kernel,
             enc_plan,
+            algorithm: Algorithm::Matrix,
+            enc_fft: None,
             max_threads: Self::env_max_threads(),
             plans: RwLock::new(HashMap::new()),
-        })
+        };
+        Ok(codec.with_algorithm(Self::env_algorithm()))
+    }
+
+    /// Environment variable read at construction to preset the algorithm
+    /// (`auto`, `matrix` or `fft`), so whole test-suite runs can repeat under
+    /// each. A testing knob like `RS_TURBO_THREADS`; an explicit
+    /// [`with_algorithm`](Self::with_algorithm) call overrides it.
+    const ALGORITHM_ENV: &'static str = "RS_TURBO_ALGORITHM";
+
+    fn env_algorithm() -> Algorithm {
+        match std::env::var(Self::ALGORITHM_ENV).as_deref() {
+            Ok("auto") | Err(std::env::VarError::NotPresent) => Algorithm::Auto,
+            Ok("matrix") => Algorithm::Matrix,
+            Ok("fft") => Algorithm::Fft,
+            other => panic!(
+                "{}: {other:?} is not an algorithm (expected auto, matrix or fft)",
+                Self::ALGORITHM_ENV
+            ),
+        }
+    }
+
+    /// Sets how the codec computes parity, and returns the codec.
+    ///
+    /// The default, [`Algorithm::Auto`], picks the faster algorithm for the
+    /// shard counts and SIMD level. Override it when your own measurements
+    /// disagree. Every choice produces identical bytes.
+    ///
+    /// ```
+    /// use reed_solomon_turbo::{Algorithm, ReedSolomon};
+    ///
+    /// let rs = ReedSolomon::new(128, 128)?.with_algorithm(Algorithm::Fft);
+    /// # Ok::<(), reed_solomon_turbo::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_algorithm(mut self, algorithm: Algorithm) -> Self {
+        let (k, m) = (self.data_shards, self.parity_shards);
+        self.algorithm = algorithm;
+        self.enc_fft = match algorithm {
+            Algorithm::Auto => self.kernel.encode_fft(k, m),
+            Algorithm::Matrix => None,
+            Algorithm::Fft => Some(Program::encode(k, m)),
+        };
+        self
     }
 
     /// Environment variable read at construction to preset the thread cap,
@@ -381,12 +452,23 @@ impl ReedSolomon {
         if len == 0 {
             return Err(Error::EmptyShards);
         }
+        if let Some(program) = &self.enc_fft {
+            let plan = par::plan(k + m, self.encode_products(), len, self.max_threads);
+            if plan.threads == 1 {
+                self.kernel.run_program(program, parity, data);
+            } else {
+                par::split_rows(parity, data, plan, &|outputs, inputs| {
+                    self.kernel.run_program(program, outputs, inputs);
+                });
+            }
+            return Ok(());
+        }
         // Parity rows k..k+m of the systematic matrix are one contiguous
         // row-major coefficient block — exactly the kernel's shape. The
         // serial path consumes the per-encoder cached plan (PLAN.md 5A):
         // zero per-call operand setup on the hot-cache small-shard rows.
         let coeffs = self.matrix.row_block(k, k + m);
-        let plan = par::plan(k, m, data[0].len(), self.max_threads);
+        let plan = par::plan(k + m, k * m, len, self.max_threads);
         if plan.threads == 1 {
             self.kernel
                 .mul_add_rows_encode(&self.enc_plan, parity, data, coeffs);
@@ -407,8 +489,8 @@ impl ReedSolomon {
         accumulate: bool,
     ) {
         let plan = par::plan(
-            inputs.len(),
-            outputs.len(),
+            inputs.len() + outputs.len(),
+            inputs.len() * outputs.len(),
             outputs[0].len(),
             self.max_threads,
         );
@@ -448,7 +530,7 @@ impl ReedSolomon {
             return Err(Error::EmptyShards);
         }
         let mismatch = AtomicBool::new(false);
-        let plan = par::plan(k, m, len, self.max_threads);
+        let plan = par::plan(k + m, self.encode_products(), len, self.max_threads);
         if plan.threads == 1 {
             return Ok(self.verify_range(refs, 0, len, &mismatch));
         }
@@ -470,6 +552,9 @@ impl ReedSolomon {
     /// sub-chunk, or as soon as `mismatch` reports another worker already
     /// found one (the overall answer is already `false` then).
     fn verify_range(&self, refs: &[&[u8]], from: usize, to: usize, mismatch: &AtomicBool) -> bool {
+        if let Some(program) = &self.enc_fft {
+            return self.verify_range_fft(program, refs, from, to, mismatch);
+        }
         let (k, m) = (self.data_shards, self.parity_shards);
         let mut buf = [0u8; VERIFY_GROUP * VERIFY_CHUNK];
         let mut chunk_in: [&[u8]; MAX_TOTAL] = [EMPTY; MAX_TOTAL];
@@ -505,6 +590,53 @@ impl ReedSolomon {
                 p0 += g;
             }
             off += c;
+        }
+        true
+    }
+
+    /// Compute per byte position of an encode, in matrix-kernel products, for
+    /// thread planning.
+    fn encode_products(&self) -> usize {
+        match &self.enc_fft {
+            Some(program) => self.kernel.fft_products(program),
+            None => self.data_shards * self.parity_shards,
+        }
+    }
+
+    /// [`verify_range`](Self::verify_range) through the encode FFT.
+    #[inline(never)] // keeps the parity buffer off the matrix path's frame
+    fn verify_range_fft(
+        &self,
+        program: &Program,
+        refs: &[&[u8]],
+        from: usize,
+        to: usize,
+        mismatch: &AtomicBool,
+    ) -> bool {
+        let (data, parity) = refs.split_at(self.data_shards);
+        let mut buf = [0u8; VERIFY_FFT_BUF];
+        let chunk = (VERIFY_FFT_BUF / parity.len()) & !63;
+        let mut off = from;
+        while off < to {
+            if mismatch.load(Ordering::Relaxed) {
+                return false;
+            }
+            let end = to.min(off + chunk);
+            let mut inputs: RowVec<&[u8]> = RowVec::new();
+            for s in data {
+                inputs.push(&s[off..end]);
+            }
+            let mut outputs: RowVec<&mut [u8]> = RowVec::new();
+            for row in buf.chunks_exact_mut(chunk).take(parity.len()) {
+                outputs.push(&mut row[..end - off]);
+            }
+            self.kernel
+                .run_program(program, outputs.as_mut_slice(), inputs.as_slice());
+            let mut rows = outputs.as_mut_slice().iter().zip(parity);
+            if rows.any(|(row, s)| **row != s[off..end]) {
+                return false;
+            }
+            off = end;
         }
         true
     }

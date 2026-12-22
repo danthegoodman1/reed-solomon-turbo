@@ -20,6 +20,9 @@ everything.
 - **Automatic multithreading** that stays byte-identical at any thread count,
   with a hot, self-parking worker pool. Small operations stay on the calling
   thread.
+- **Fast wide codes.** An additive FFT encodes and verifies codes such as
+  128+128 in O(n log n), with the same bytes as the matrix; see
+  [Algorithms](#algorithms).
 - **Allocation-free hot paths.** All methods take `&self` and are thread-safe.
 - **Beats Go's `klauspost/reedsolomon`** single-process on every configuration
   measured by the project gate (40 / 40, median-of-3); see
@@ -78,6 +81,7 @@ safe to call concurrently.
 | --- | --- |
 | `ReedSolomon::new(data, parity)` | Build a codec; selects the best SIMD kernel for this CPU once. |
 | `with_max_threads(n)` | Cap threads per operation (caller included); `1` pins to the calling thread. Returns the codec. |
+| `with_algorithm(a)` | Choose `Algorithm::Auto` (default), `Matrix` or `Fft`; affects speed only. Returns the codec. |
 | `encode(&mut shards)` | Fill the `parity` shards from the `data` shards (data shards first, in place). |
 | `encode_sep(data, parity)` | `encode` with data and parity in separate borrows. |
 | `verify(&shards) -> bool` | Check parity is consistent with the data (allocation-free). |
@@ -132,6 +136,30 @@ at construction and is not part of the stable API.
 > no AVX-512, so the AVX-512+GFNI kernel is certified for **correctness** under
 > Intel SDE and its **performance has only been validated opportunistically**,
 > not on native AVX-512 silicon.
+
+### Algorithms
+
+Encode and verify have two implementations that produce identical bytes:
+
+- **Matrix:** `k·m` products per byte position. Fastest for narrow codes.
+- **FFT:** an additive FFT (Lin–Chung–Han) needing about `n·log2 n` products
+  for `n` shards. Fastest for wide codes.
+
+`Algorithm::Auto` picks per codec from the shard counts and SIMD level. On
+AVX2+GFNI it uses the FFT from 16 data shards up, once there is enough parity:
+16+16, 50+20 and 200+56 qualify, 10+4 and 10+30 stay on the matrix. Without
+GFNI, products cost more and the FFT starts sooner, at 12+4 on AVX2. AVX-512 and
+NEON always use the matrix under `Auto`, because the FFT has yet to be
+timed on that hardware. If you run wide codes there, measure both:
+
+```rust
+use reed_solomon_turbo::{Algorithm, ReedSolomon};
+
+let rs = ReedSolomon::new(128, 128)?.with_algorithm(Algorithm::Fft);
+# Ok::<(), reed_solomon_turbo::Error>(())
+```
+
+Reconstruction uses the matrix under every setting.
 
 ## Performance
 
@@ -197,6 +225,24 @@ on every cell in that layout too (default mode; median of three):
 > 133 ns); the naive 4 KB row carries a ratified ≤ 1.10x allowance for that
 > min-level near-tie rather than a strict-win requirement.
 
+### Wide codes
+
+The FFT against this crate's own matrix path on the reference box, encode,
+pooled layout. `Auto` picks the FFT for every row here.
+
+| Config | 1 thread: matrix | FFT | | Auto threads: matrix | FFT | |
+| --- | --- | --- | --- | --- | --- | --- |
+| 32+32 @ 64 KB | 321 µs | 198 µs | 1.6x | 108 µs | 66 µs | 1.6x |
+| 64+64 @ 64 KB | 1.29 ms | 418 µs | 3.1x | 731 µs | 126 µs | 5.8x |
+| 128+128 @ 64 KB | 4.65 ms | 1.07 ms | 4.4x | 1.39 ms | 299 µs | 4.7x |
+| 200+56 @ 64 KB | 3.17 ms | 947 µs | 3.4x | 1.87 ms | 317 µs | 5.9x |
+| 64+64 @ 1 MB | 21.6 ms | 8.05 ms | 2.7x | 3.45 ms | 2.51 ms | 1.4x |
+| 128+128 @ 1 MB | 77.5 ms | 20.7 ms | 3.7x | 11.4 ms | 6.50 ms | 1.7x |
+| 200+56 @ 1 MB | 55.2 ms | 19.6 ms | 2.8x | 11.2 ms | 5.31 ms | 2.1x |
+
+At 1 MB with every core busy, memory bandwidth limits both. Verify gains
+nearly as much as encode.
+
 ### Apple Silicon (aarch64 / NEON)
 
 The gate above is the x86 reference box. On an M3 Max (NEON; Apple Silicon has
@@ -253,9 +299,12 @@ fails on specific erasure patterns. This crate is certified in depth, and the
 `unsafe` used by the SIMD kernels and the thread pool is confined to two
 audited modules.
 
-- **74 tests** (73 unit/integration functions plus the crate-level doc
-  example), run under **every kernel level** the CPU supports via a forced
-  per-level matrix (`scalar`, `ssse3`, `avx2`, `gfni`, `avx512`, `neon`).
+- **82 tests** (80 unit/integration functions plus two doc examples), run
+  under **every kernel level** the CPU supports via a forced per-level matrix
+  (`scalar`, `ssse3`, `avx2`, `gfni`, `avx512`, `neon`).
+- **FFT against matrix:** the FFT's coefficients equal the matrix's for all
+  32,640 valid shard counts, and its SIMD executors match the scalar matrix
+  kernel at every level, tail length and thread cap tested.
 - **Golden differential** vs `klauspost/reedsolomon`: byte-identity against
   vectors generated from the Go library across many `(k, m)` shapes and shard
   lengths.
