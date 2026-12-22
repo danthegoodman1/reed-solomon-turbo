@@ -61,11 +61,11 @@
 //!
 //! # Algorithms
 //!
-//! Encode and verify can use the coefficient matrix (`k·m` products per byte
-//! position) or an additive FFT (about `n·log2 n` for `n` shards). Both
-//! produce identical bytes. [`Algorithm::Auto`], the default, picks the faster
-//! one for the shard counts and SIMD level;
-//! [`ReedSolomon::with_algorithm`] overrides it.
+//! Every operation can use the coefficient matrix (one product per input and
+//! output shard pair) or an additive FFT (about `n·log2 n` products for `n`
+//! shards). Both produce identical bytes. [`Algorithm::Auto`], the default,
+//! picks the faster one for the shard counts, SIMD level and number of missing
+//! shards; [`ReedSolomon::with_algorithm`] overrides it.
 //!
 //! # Worker-pool lifecycle
 //!

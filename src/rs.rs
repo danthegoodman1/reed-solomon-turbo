@@ -1,6 +1,6 @@
 //! The public `ReedSolomon` codec: systematic encode, verify, and
-//! reconstruct, all routed through the shared kernel row operation
-//! ([`KernelKind::mul_add_rows`]).
+//! reconstruct, each routed through the shared kernel row operation
+//! ([`KernelKind::mul_add_rows`]) or an FFT ([`KernelKind::run_program`]).
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
@@ -85,14 +85,15 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// How a codec computes parity; see [`ReedSolomon::with_algorithm`].
+/// How a codec computes shards; see [`ReedSolomon::with_algorithm`].
 ///
 /// Every algorithm produces the same bytes, so this affects speed only.
 /// Shards written under one setting verify and reconstruct under any other.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Algorithm {
-    /// Pick the faster algorithm for the shard counts and SIMD level.
+    /// Pick the faster algorithm for the shard counts, SIMD level and, when
+    /// reconstructing, the number of missing shards.
     #[default]
     Auto,
     /// Multiply by the coefficient matrix: one GF product per (input, output)
@@ -103,27 +104,29 @@ pub enum Algorithm {
     Fft,
 }
 
-/// 256-bit bitmap of which shard indices are present; the decode-plan cache
-/// key. The decode plan is a pure function of this bitmap (plus the encoder
-/// configuration), because the k source rows are always the first k present
-/// shards in ascending order.
+/// 256-bit bitmap of which shard indices are present.
 type PresentSet = [u64; 4];
 
-/// Cached decode coefficients for one erasure pattern.
+/// The decode-plan cache key. A plan is a pure function of it (plus the codec
+/// configuration), because the k source rows are always the first k present
+/// shards in ascending order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PlanKey {
+    present: PresentSet,
+    /// Leave missing parity shards out. Set only when there are some, so
+    /// that both reconstruct calls share a plan when they do the same work.
+    data_only: bool,
+}
+
+/// How to rebuild one erasure pattern's missing shards from its first k
+/// present ones. Inputs and outputs are both in ascending shard order, so
+/// missing data precedes missing parity.
 #[derive(Debug)]
-struct DecodePlan {
-    /// Row-major kernel coefficient block over the first `data` present
-    /// shards (ascending): one row per missing data shard (ascending shard
-    /// order), then one row per missing parity shard (ascending). A single
-    /// kernel application of this block onto the present shards reproduces
-    /// every missing shard — missing parity is expressed directly over the
-    /// present shards, so reconstruction never needs a second pass over the
-    /// data.
-    rows: Vec<u8>,
-    /// Number of leading rows that regenerate missing data shards.
-    missing_data: usize,
-    /// Number of trailing rows that regenerate missing parity shards.
-    missing_parity: usize,
+enum DecodePlan {
+    /// One coefficient row per output, over the first k present shards.
+    Matrix(Vec<u8>),
+    /// The same map as an FFT.
+    Fft(Program),
 }
 
 /// A systematic Reed-Solomon erasure codec over GF(2^8) for `data` + `parity`
@@ -178,7 +181,7 @@ pub struct ReedSolomon {
     /// cap beyond auto sizing); see [`with_max_threads`](Self::with_max_threads).
     max_threads: usize,
     /// Erasure-pattern plan cache; see [`DecodePlan`].
-    plans: RwLock<HashMap<PresentSet, Arc<DecodePlan>>>,
+    plans: RwLock<HashMap<PlanKey, Arc<DecodePlan>>>,
 }
 
 impl ReedSolomon {
@@ -271,11 +274,12 @@ impl ReedSolomon {
         }
     }
 
-    /// Sets how the codec computes parity, and returns the codec.
+    /// Sets how the codec encodes, verifies and reconstructs, and returns the
+    /// codec.
     ///
-    /// The default, [`Algorithm::Auto`], picks the faster algorithm for the
-    /// shard counts and SIMD level. Override it when your own measurements
-    /// disagree. Every choice produces identical bytes.
+    /// The default, [`Algorithm::Auto`], picks the faster algorithm for each
+    /// operation. Override it when your own measurements disagree. Every
+    /// choice produces identical bytes.
     ///
     /// ```
     /// use reed_solomon_turbo::{Algorithm, ReedSolomon};
@@ -287,6 +291,7 @@ impl ReedSolomon {
     pub fn with_algorithm(mut self, algorithm: Algorithm) -> Self {
         let (k, m) = (self.data_shards, self.parity_shards);
         self.algorithm = algorithm;
+        self.plans = RwLock::default();
         self.enc_fft = match algorithm {
             Algorithm::Auto => self.kernel.encode_fft(k, m),
             Algorithm::Matrix => None,
@@ -453,14 +458,7 @@ impl ReedSolomon {
             return Err(Error::EmptyShards);
         }
         if let Some(program) = &self.enc_fft {
-            let plan = par::plan(k + m, self.encode_products(), len, self.max_threads);
-            if plan.threads == 1 {
-                self.kernel.run_program(program, parity, data);
-            } else {
-                par::split_rows(parity, data, plan, &|outputs, inputs| {
-                    self.kernel.run_program(program, outputs, inputs);
-                });
-            }
+            self.dispatch_program(program, parity, data);
             return Ok(());
         }
         // Parity rows k..k+m of the systematic matrix are one contiguous
@@ -499,6 +497,23 @@ impl ReedSolomon {
                 .mul_add_rows(outputs, inputs, coeffs, accumulate);
         } else {
             par::mul_add_rows_parallel(self.kernel, outputs, inputs, coeffs, accumulate, plan);
+        }
+    }
+
+    /// [`dispatch_rows`](Self::dispatch_rows) for an FFT program.
+    fn dispatch_program(&self, program: &Program, outputs: &mut [&mut [u8]], inputs: &[&[u8]]) {
+        let plan = par::plan(
+            inputs.len() + outputs.len(),
+            self.kernel.fft_products(program),
+            outputs[0].len(),
+            self.max_threads,
+        );
+        if plan.threads == 1 {
+            self.kernel.run_program(program, outputs, inputs);
+        } else {
+            par::split_rows(outputs, inputs, plan, &|outputs, inputs| {
+                self.kernel.run_program(program, outputs, inputs);
+            });
         }
     }
 
@@ -712,17 +727,12 @@ impl ReedSolomon {
 
         // Every missing shard — data and parity alike — is a fixed linear
         // combination of the first k present shards, and the cached plan
-        // holds all those coefficient rows as one contiguous block (data
-        // rows first, then parity rows; both ascending). One kernel call
-        // regenerates everything: no second pass over the data for parity.
-        let plan = self.decode_plan(key);
-        debug_assert_eq!(plan.missing_data, missing_data);
-        debug_assert_eq!(plan.missing_parity, missing_parity);
-        let rows = if data_only {
-            &plan.rows[..missing_data * k]
-        } else {
-            &plan.rows[..]
-        };
+        // holds that map for all requested outputs. One pass over the inputs
+        // regenerates everything.
+        let plan = self.decode_plan(PlanKey {
+            present: key,
+            data_only: data_only && missing_parity > 0,
+        });
         let mut inputs: RowVec<&[u8]> = RowVec::new();
         let mut outputs: RowVec<&mut [u8]> = RowVec::new();
         for (idx, (buf, ok)) in shards.iter_mut().enumerate() {
@@ -731,15 +741,15 @@ impl ReedSolomon {
                     inputs.push(T::as_ref(buf));
                 }
             } else if idx < k || !data_only {
-                // Plan rows and outputs share the same ascending shard
-                // order (all missing data indices precede all missing
-                // parity indices), so row j of the block targets
-                // outputs[j].
+                // The plan's outputs are in the same ascending shard order.
                 outputs.push(T::as_mut(buf));
             }
         }
-        debug_assert!(inputs.as_slice().len() == k && outputs.as_slice().len() * k == rows.len());
-        self.dispatch_rows(outputs.as_mut_slice(), inputs.as_slice(), rows, false);
+        let (inputs, outputs) = (inputs.as_slice(), outputs.as_mut_slice());
+        match &*plan {
+            DecodePlan::Matrix(rows) => self.dispatch_rows(outputs, inputs, rows, false),
+            DecodePlan::Fft(program) => self.dispatch_program(program, outputs, inputs),
+        }
         for (_, ok) in shards[..k].iter_mut() {
             *ok = true;
         }
@@ -764,13 +774,14 @@ impl ReedSolomon {
     /// | 4+2 | 170 ns | 178 ns | 242 ns |
     /// | 10+4 | 798 ns | 848 ns | 1,058 ns |
     ///
-    /// Caching pays because a plan costs O(k² + k·missing) lookups, which
-    /// grows past the kernel's own time on small shards of wide codes. The
+    /// Caching pays because a plan costs O(k² + k·missing) lookups, plus up to
+    /// ~100 µs to compile an FFT, which grows past the kernel's own time on
+    /// small shards of wide codes. The
     /// rotating column shows the unbounded map stays fast at realistic
     /// pattern populations (an entry is ~100 bytes; even the full
     /// 1,470-pattern population of a 10+4 code is ~150 KB). Lookup cost is
     /// the lock and `Arc` traffic; a cheaper hasher measured no faster.
-    fn decode_plan(&self, key: PresentSet) -> Arc<DecodePlan> {
+    fn decode_plan(&self, key: PlanKey) -> Arc<DecodePlan> {
         if let Some(plan) = self
             .plans
             .read()
@@ -785,10 +796,10 @@ impl ReedSolomon {
         Arc::clone(map.entry(key).or_insert(plan))
     }
 
-    fn build_plan(&self, key: &PresentSet) -> DecodePlan {
+    fn build_plan(&self, key: &PlanKey) -> DecodePlan {
         let k = self.data_shards;
         let total = k + self.parity_shards;
-        let present = |idx: usize| (key[idx / 64] >> (idx % 64)) & 1 == 1;
+        let present = |idx: usize| (key.present[idx / 64] >> (idx % 64)) & 1 == 1;
         // The k source rows: first k present shards, ascending — must match
         // the input-gathering order in `reconstruct_impl`.
         let mut chosen = Vec::with_capacity(k);
@@ -804,14 +815,16 @@ impl ReedSolomon {
         // Every shard is the value of one degree-< k polynomial at its own
         // index, so missing data and missing parity are both evaluations of
         // the polynomial through the chosen shards.
-        let missing: Vec<usize> = (0..total).filter(|&idx| !present(idx)).collect();
-        let missing_data = missing.iter().filter(|&&idx| idx < k).count();
-        let missing_parity = missing.len() - missing_data;
-        let rows = matrix::interpolation_rows(&chosen, &missing);
-        DecodePlan {
-            rows,
-            missing_data,
-            missing_parity,
+        let end = if key.data_only { k } else { total };
+        let missing: Vec<usize> = (0..end).filter(|&idx| !present(idx)).collect();
+        let program = match self.algorithm {
+            Algorithm::Auto => self.kernel.decode_fft(total, &chosen, &missing),
+            Algorithm::Matrix => None,
+            Algorithm::Fft => Some(Program::decode(total, &chosen, &missing)),
+        };
+        match program {
+            Some(program) => DecodePlan::Fft(program),
+            None => DecodePlan::Matrix(matrix::interpolation_rows(&chosen, &missing)),
         }
     }
 }

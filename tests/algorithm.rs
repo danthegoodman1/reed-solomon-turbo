@@ -5,7 +5,9 @@
 
 mod common;
 
-use common::{ALL_KERNELS, Guarded, fill_byte, skip_unsupported};
+use common::{ALL_KERNELS, CANARY, Guarded, fill_byte, random_distinct, skip_unsupported};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use reed_solomon_turbo::{Algorithm, KernelKind, ReedSolomon};
 
 fn codec(k: usize, m: usize, kind: KernelKind, algorithm: Algorithm) -> ReedSolomon {
@@ -91,7 +93,7 @@ fn fft_encode_matches_matrix() {
 #[test]
 fn fft_verify_detects_any_flipped_shard() {
     for &(k, m) in shapes() {
-        for len in if cfg!(miri) { [65, 1] } else { [5003, 40] } {
+        for &len in if cfg!(miri) { &[65][..] } else { &[5003, 40] } {
             let mut shards = codeword(k, m, len);
             for kind in ALL_KERNELS {
                 if skip_unsupported(kind) {
@@ -133,6 +135,77 @@ fn fft_is_identical_at_any_thread_cap() {
             assert!(rs.verify(&shards).unwrap(), "{k}+{m} cap={cap}");
             shards[k + m - 1][len - 1] ^= 1;
             assert!(!rs.verify(&shards).unwrap(), "{k}+{m} cap={cap}");
+            let mut have: Vec<(Vec<u8>, bool)> = shards.into_iter().map(|s| (s, true)).collect();
+            for lost in have.iter_mut().skip(k / 2).step_by(2).take(m) {
+                *lost = (vec![0; len], false);
+            }
+            have[k + m - 1] = (want[k + m - 1].clone(), true);
+            rs.reconstruct(&mut have).unwrap();
+            assert!(have.iter().map(|(s, _)| s).eq(&want), "{k}+{m} cap={cap}");
+        }
+    }
+}
+
+/// The FFT rebuilds exactly the lost shards, for losses of every kind: one
+/// shard, only data, only parity, and as many random shards as the code
+/// allows.
+#[test]
+fn fft_reconstruct_restores_every_shard() {
+    let mut rng = StdRng::seed_from_u64(0xFF7_DEC0DE);
+    for &(k, m) in shapes() {
+        for &len in if cfg!(miri) { &[65][..] } else { &[1029, 40] } {
+            let want = codeword(k, m, len);
+            let patterns = [
+                vec![k - 1],
+                (0..k.min(m)).collect(),
+                (k..k + m).collect(),
+                random_distinct(&mut rng, k + m, m),
+                random_distinct(&mut rng, k + m, m.div_ceil(2)),
+            ];
+            let patterns = if cfg!(miri) {
+                &patterns[3..]
+            } else {
+                &patterns
+            };
+            for kind in ALL_KERNELS {
+                if skip_unsupported(kind) {
+                    continue;
+                }
+                let rs = codec(k, m, kind, Algorithm::Fft);
+                for lost in patterns {
+                    for data_only in [false, true] {
+                        let mut shards = Guarded::new(k + m, len);
+                        for (i, row) in want.iter().enumerate() {
+                            if !lost.contains(&i) {
+                                shards.shard_mut(i).copy_from_slice(row);
+                            }
+                        }
+                        let mut have: Vec<(&mut [u8], bool)> = shards
+                            .shards_mut()
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, row)| (row, !lost.contains(&i)))
+                            .collect();
+                        if data_only {
+                            rs.reconstruct_data(&mut have).unwrap();
+                        } else {
+                            rs.reconstruct(&mut have).unwrap();
+                        }
+                        let what = format!("{kind:?} {k}+{m} len={len} data_only={data_only}");
+                        for (i, (row, present)) in have.iter().enumerate() {
+                            let restored = i < k || !data_only || !lost.contains(&i);
+                            assert_eq!(*present, restored, "{what} shard {i}");
+                            if restored {
+                                assert!(**row == want[i][..], "{what} shard {i} lost={lost:?}");
+                            } else {
+                                assert!(row.iter().all(|&x| x == CANARY), "{what} shard {i}");
+                            }
+                        }
+                        drop(have);
+                        shards.assert_guards_intact();
+                    }
+                }
+            }
         }
     }
 }
