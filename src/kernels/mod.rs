@@ -28,6 +28,45 @@ mod ssse3;
 /// Maximum rows (inputs or outputs) a kernel call can see: `k + m <= 256`.
 pub(crate) const MAX_ROWS: usize = 256;
 
+/// Working-set budget (bytes, all rows together) of one position strip when
+/// an operation reads its rows more than once. Sized to fit a core's L2
+/// (3 MiB per P-core and 1 MiB per E-core share on the reference box), so the
+/// re-reads hit L2 instead of DRAM.
+const STRIP_WS: usize = 1 << 20;
+
+/// Floor for the strip length, keeping per-strip call overhead negligible at
+/// extreme row counts (256 rows × 8 KiB = 2 MiB still roughly honors the L2
+/// budget).
+const STRIP_MIN: usize = 8 << 10;
+
+/// Strip length for `rows` total rows under a working-set `budget`: the
+/// largest 64-byte multiple whose all-rows footprint honors it, floored at
+/// [`STRIP_MIN`].
+#[inline]
+fn strip_len_ws(rows: usize, budget: usize) -> usize {
+    ((budget / rows.max(1)).max(STRIP_MIN)) & !63
+}
+
+/// [`strip_len_ws`] at the L2 budget [`STRIP_WS`].
+#[inline]
+fn strip_len(rows: usize) -> usize {
+    strip_len_ws(rows, STRIP_WS)
+}
+
+/// Aligns the calling function's stack frame for vectors of type `V`.
+///
+/// Call it first in any kernel that holds more vectors than there are
+/// registers. The compiler keeps the rest on the stack, in slots only 16-byte
+/// aligned unless the frame holds an aligned local. Where the frame crosses a
+/// page, such a slot can straddle the boundary, and every pass of the hot loop
+/// then pays for page-split loads and stores: up to 2.3x on whole operations,
+/// at 3-6% of stack positions. Aligned slots never straddle.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn align_frame<V>() {
+    core::hint::black_box(&mut core::mem::MaybeUninit::<V>::uninit());
+}
+
 /// Selectable kernel implementation level.
 ///
 /// Not part of the supported public API (hence `#[doc(hidden)]`; may change
@@ -186,7 +225,6 @@ impl KernelKind {
     /// (`select()` asserts it for the env override, `new_with_kernel`
     /// asserts it for the programmatic one, `best()` returns only detected
     /// levels), and every internal caller passes a codec-stored kind.
-    #[allow(unsafe_code)] // the one place kernel levels are invoked
     #[inline] // level match + per-level call; inlining removes one hop of
     // call/spill overhead from the nanosecond-scale 4 KB rows (PLAN.md 5A)
     pub(crate) fn mul_add_rows_span(
@@ -202,6 +240,87 @@ impl KernelKind {
             "kernel row operation supports at most {MAX_ROWS} input rows and {MAX_ROWS} \
              output rows"
         );
+        let len = outputs.first().map_or(0, |o| o.len());
+        if outputs.len() > self.outputs_per_pass(inputs.len())
+            && len > strip_len(inputs.len() + outputs.len())
+        {
+            self.mul_add_rows_strips(outputs, inputs, coeffs, accumulate, total_ws);
+        } else {
+            self.mul_add_rows_level(outputs, inputs, coeffs, accumulate, total_ws);
+        }
+    }
+
+    /// Output rows this level computes per pass over `inputs` input rows: its
+    /// widest output tile. An operation with more outputs than this reads
+    /// every input again.
+    #[inline]
+    fn outputs_per_pass(self, inputs: usize) -> usize {
+        match self {
+            KernelKind::Avx2Gfni | KernelKind::Avx512Gfni => {
+                if inputs <= 12 {
+                    32
+                } else {
+                    10
+                }
+            }
+            KernelKind::Ssse3 | KernelKind::Avx2 | KernelKind::Neon => 4,
+            KernelKind::Scalar => 1,
+        }
+    }
+
+    /// Runs a multi-pass row operation one L2-sized position strip at a time,
+    /// so DRAM supplies each input once however many passes the level makes.
+    /// Positions are independent, so the bytes match the unsplit call.
+    #[inline(never)] // keeps the row tables off the small-shard path's frame
+    fn mul_add_rows_strips(
+        self,
+        outputs: &mut [&mut [u8]],
+        inputs: &[&[u8]],
+        coeffs: &[u8],
+        accumulate: bool,
+        total_ws: Option<usize>,
+    ) {
+        let rows = inputs.len() + outputs.len();
+        let len = outputs[0].len();
+        assert!(
+            outputs.iter().all(|o| o.len() == len) && inputs.iter().all(|i| i.len() == len),
+            "all input and output rows must share one length"
+        );
+        let total_ws = total_ws.or(Some(rows * len));
+        let strip = strip_len(rows);
+        let mut from = 0;
+        while from < len {
+            let to = len.min(from + strip);
+            let mut strip_in: RowVec<&[u8]> = RowVec::new();
+            for row in inputs {
+                strip_in.push(&row[from..to]);
+            }
+            let mut strip_out: RowVec<&mut [u8]> = RowVec::new();
+            for row in outputs.iter_mut() {
+                strip_out.push(&mut row[from..to]);
+            }
+            self.mul_add_rows_level(
+                strip_out.as_mut_slice(),
+                strip_in.as_slice(),
+                coeffs,
+                accumulate,
+                total_ws,
+            );
+            from = to;
+        }
+    }
+
+    /// One kernel call at this level.
+    #[allow(unsafe_code)] // the one place kernel levels are invoked
+    #[inline] // see mul_add_rows_span
+    fn mul_add_rows_level(
+        self,
+        outputs: &mut [&mut [u8]],
+        inputs: &[&[u8]],
+        coeffs: &[u8],
+        accumulate: bool,
+        total_ws: Option<usize>,
+    ) {
         #[cfg(not(target_arch = "x86_64"))]
         let _ = total_ws; // store-flavor heuristics are x86-only: aarch64
         // has no non-temporal stores, so the NEON level ignores the hint

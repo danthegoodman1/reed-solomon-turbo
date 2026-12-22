@@ -87,20 +87,34 @@ const WORK_GRAIN: usize = 512;
 /// leaving the tail latency to one straggler.
 const CHUNKS_PER_THREAD: usize = 4;
 
-/// Touched-bytes volume past which an operation is treated as DRAM-bound
-/// (well beyond any L3 this crate will meet soon) and the thread count is
-/// capped at [`STREAM_THREADS`]: once memory bandwidth is saturated, more
-/// threads only add contention. Measured on the reference box at
-/// 4+2 @ 16 MB (96 MB touched): medians 1.20-1.30 ms at 8 threads vs
-/// 1.37-1.46 ms at 24 (and 2.23 ms serial) — the 8-12 thread range is a
-/// flat optimum, above it throughput degrades.
+/// Touched-bytes volume past which DRAM supplies an operation's rows (well
+/// beyond any L3 this crate will meet soon), so the thread count is capped at
+/// [`stream_threads`].
 const STREAM_WS: usize = 64 << 20;
 
-/// Thread cap for DRAM-bound operations (see [`STREAM_WS`]). Tuned to the
-/// Arrow Lake reference box's dual-channel DDR5; to be re-derived on the
-/// other hardware classes (M3 Max, AVX-512 servers, CI runners) in
-/// PLAN.md Phases 4/6.
+/// Floor of the thread cap for DRAM-supplied operations: enough threads to
+/// nearly saturate the reference box's dual-channel DDR5.
 const STREAM_THREADS: usize = 8;
+
+/// Thread cap for an operation whose rows come from DRAM. Threads beyond the
+/// point where memory bandwidth saturates only pay off when each byte also
+/// carries a lot of arithmetic, so the cap grows with the GF products per
+/// touched byte, `k·m / (k + m)`. Measured on the Arrow Lake reference box
+/// (24 cores), median ms:
+///
+/// | Shape | products/byte | 8 threads | 16 | 24 |
+/// | --- | --- | --- | --- | --- |
+/// | 4+2 @ 16 MB | 1.3 | 1.14 | 1.04 | 1.00 |
+/// | 10+30 @ 4 MB | 7.5 | 4.00 | 4.06 | 4.09 |
+/// | 50+20 @ 1 MB | 14 | 1.59 | 1.24 | 1.11 |
+/// | 64+64 @ 1 MB | 32 | 5.59 | 3.95 | 3.37 |
+/// | 128+128 @ 4 MB | 64 | 53.6 | 47.8 | 41.3 |
+///
+/// Narrow shapes gain at most ~12% from three times the cores, so they stay
+/// at the floor and leave the rest of the machine free.
+fn stream_threads(inputs: usize, outputs: usize) -> usize {
+    STREAM_THREADS.max(2 * inputs * outputs / (inputs + outputs))
+}
 
 /// Worker stack size. Kernel frames are small and allocation-free (row
 /// pointer tables ≤ 4 KiB, per-tile operand tables ≤ 20 KiB, verify's 1 KiB
@@ -168,7 +182,7 @@ pub(crate) fn plan(inputs: usize, outputs: usize, len: usize, max_threads: usize
     }
     let touched = (inputs + outputs).saturating_mul(len);
     let stream_cap = if touched >= STREAM_WS {
-        STREAM_THREADS
+        stream_threads(inputs, outputs)
     } else {
         usize::MAX
     };
@@ -864,6 +878,19 @@ mod tests {
         assert!(p.threads <= p.chunks);
         let capped = plan(4, 2, 16 << 20, 2);
         assert!(capped.threads <= 2);
+    }
+
+    /// DRAM-supplied operations stay at the floor when narrow and use more
+    /// threads when each byte carries more arithmetic.
+    #[test]
+    #[cfg(not(miri))]
+    fn stream_cap_grows_with_compute() {
+        let avail = available_parallelism();
+        let narrow = plan(4, 2, 16 << 20, usize::MAX);
+        assert_eq!(narrow.threads, STREAM_THREADS.min(avail));
+        let wide = plan(128, 128, 1 << 20, usize::MAX);
+        assert_eq!(wide.threads, 64.min(avail));
+        assert_eq!(plan(128, 128, 1 << 20, 3).threads, 3.min(avail));
     }
 
     #[test]
