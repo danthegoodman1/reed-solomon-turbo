@@ -89,7 +89,7 @@ Errors are the single [`Error`] enum (`InvalidShardCounts`, `WrongShardCount`,
 `EmptyShards`, `ShardLengthMismatch`, `NotEnoughShards`); on error no shard is
 modified. Zero-length shards are rejected, matching `reed-solomon-erasure`.
 
-Reconstruction memoizes one inverted matrix per distinct erasure pattern the
+Reconstruction memoizes one coefficient block per distinct erasure pattern the
 first time that pattern is seen; every subsequent reconstruction of that
 pattern is allocation-free.
 
@@ -252,7 +252,7 @@ fails on specific erasure patterns. This crate is certified in depth, and the
 `unsafe` used by the SIMD kernels and the thread pool is confined to two
 audited modules.
 
-- **69 tests** (68 unit/integration functions plus the crate-level doc
+- **72 tests** (71 unit/integration functions plus the crate-level doc
   example), run under **every kernel level** the CPU supports via a forced
   per-level matrix (`scalar`, `ssse3`, `avx2`, `gfni`, `avx512`, `neon`).
 - **Golden differential** vs `klauspost/reedsolomon`: byte-identity against

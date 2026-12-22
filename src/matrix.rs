@@ -1,5 +1,12 @@
-//! Dense matrices over GF(2^8) and the Backblaze/klauspost systematic
-//! encoding-matrix construction (Vandermonde × inverse of its top square).
+//! The Backblaze/klauspost systematic encoding matrix over GF(2^8), and the
+//! closed-form interpolation rows that generate it and every decode matrix.
+//!
+//! The code is polynomial evaluation: the k data shards are the values at
+//! points `0..k` of the unique polynomial of degree < k through them, and
+//! parity shard p is that polynomial's value at point `k + p`. Any k shards
+//! determine the polynomial, so encoding and decoding are the same operation —
+//! evaluate at some points given the values at k others — and both take their
+//! coefficients from [`interpolation_rows`].
 #![forbid(unsafe_code)]
 
 use crate::gf;
@@ -13,6 +20,90 @@ pub(crate) struct Matrix {
 }
 
 impl Matrix {
+    pub(crate) fn row_count(&self) -> usize {
+        self.rows
+    }
+
+    pub(crate) fn col_count(&self) -> usize {
+        self.cols
+    }
+
+    /// Rows `r0..r1` as one contiguous row-major slice (the kernel's
+    /// row-major coefficient-block shape).
+    pub(crate) fn row_block(&self, r0: usize, r1: usize) -> &[u8] {
+        debug_assert!(r0 <= r1 && r1 <= self.rows);
+        &self.data[r0 * self.cols..r1 * self.cols]
+    }
+}
+
+/// Coefficients that evaluate, at each of `targets`, the polynomial of degree
+/// < k given by its values at the k points `sources`: row-major
+/// `targets.len() × k`, in the kernels' coefficient-block layout.
+///
+/// Points are shard indices. They must be < 256, `sources` must be distinct,
+/// and no target may be a source.
+///
+/// This is Lagrange interpolation. With `Z(x) = Π_j (x − s_j)`, the
+/// coefficient of source `s_c` at target `x` is
+/// `Z(x) / ((x − s_c) · Π_{j≠c} (s_c − s_j))`. Subtraction is XOR and products
+/// are sums of discrete logs, so the block costs O(k² + k·targets) table
+/// lookups.
+pub(crate) fn interpolation_rows(sources: &[usize], targets: &[usize]) -> Vec<u8> {
+    debug_assert!(targets.iter().all(|t| !sources.contains(t)));
+    // log Π_j (x − s_j) mod 255. LOG[0] is 0, so when x is itself a source
+    // its own zero factor drops out, leaving exactly Π_{j≠c} (s_c − s_j).
+    // At most 255 terms of at most 254 each fit u32 with room to spare.
+    let log_product = |x: usize| -> usize {
+        let sum: u32 = sources.iter().map(|&s| u32::from(gf::LOG[x ^ s])).sum();
+        (sum % 255) as usize
+    };
+    let source_logs: Vec<usize> = sources.iter().map(|&s| log_product(s)).collect();
+    let mut rows = Vec::with_capacity(sources.len() * targets.len());
+    for &x in targets {
+        let zx = log_product(x);
+        for (&s, &ds) in sources.iter().zip(&source_logs) {
+            // Both subtrahends are < 255, so adding 510 keeps this positive.
+            let log = zx + 510 - ds - gf::LOG[x ^ s] as usize;
+            rows.push(gf::EXP[log % 255]);
+        }
+    }
+    rows
+}
+
+/// The Backblaze/klauspost systematic encoding matrix for `k` data shards and
+/// `total = k + m` total shards. The top k rows are the identity (systematic:
+/// data shards pass through) and the bottom m rows generate parity.
+///
+/// Backblaze defines it as the `total × k` Vandermonde matrix at the distinct
+/// points 0..total, right-multiplied by the inverse of its top k×k block. That
+/// product maps values at points 0..k to coefficients and then to values at
+/// 0..total, which is interpolation, so the parity rows come straight from
+/// [`interpolation_rows`]. The tests check the two constructions byte for byte.
+///
+/// Why this is MDS (any k of the k+m shards suffice): a polynomial of degree
+/// < k is determined by its values at any k distinct points. Note the classic
+/// pitfall this construction avoids: *stacking* an identity on top of a raw
+/// Vandermonde matrix is famously NOT MDS (Plank's 2005 correction); the
+/// layer-4 erasure-pattern sweeps exist to catch exactly that class of bug.
+pub(crate) fn systematic(k: usize, total: usize) -> Matrix {
+    debug_assert!(k >= 1 && total > k && total <= 256);
+    let points: Vec<usize> = (0..total).collect();
+    let mut data = vec![0u8; k * k];
+    for i in 0..k {
+        data[i * k + i] = 1;
+    }
+    data.extend(interpolation_rows(&points[..k], &points[k..]));
+    Matrix {
+        rows: total,
+        cols: k,
+        data,
+    }
+}
+
+/// Dense linear algebra for the test oracle: the Backblaze construction and
+/// decode-by-inversion, computed from their definitions.
+#[cfg(test)]
+impl Matrix {
     pub(crate) fn zeroed(rows: usize, cols: usize) -> Self {
         Matrix {
             rows,
@@ -21,7 +112,6 @@ impl Matrix {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn identity(n: usize) -> Self {
         let mut m = Matrix::zeroed(n, n);
         for i in 0..n {
@@ -44,14 +134,6 @@ impl Matrix {
         m
     }
 
-    pub(crate) fn row_count(&self) -> usize {
-        self.rows
-    }
-
-    pub(crate) fn col_count(&self) -> usize {
-        self.cols
-    }
-
     #[inline]
     pub(crate) fn get(&self, r: usize, c: usize) -> u8 {
         debug_assert!(r < self.rows && c < self.cols);
@@ -67,13 +149,6 @@ impl Matrix {
     /// Row `r` as a contiguous slice of `cols` coefficients.
     pub(crate) fn row(&self, r: usize) -> &[u8] {
         &self.data[r * self.cols..(r + 1) * self.cols]
-    }
-
-    /// Rows `r0..r1` as one contiguous row-major slice (the kernel's
-    /// row-major coefficient-block shape).
-    pub(crate) fn row_block(&self, r0: usize, r1: usize) -> &[u8] {
-        debug_assert!(r0 <= r1 && r1 <= self.rows);
-        &self.data[r0 * self.cols..r1 * self.cols]
     }
 
     /// A new matrix formed by gathering `indices` rows of `self`, in order.
@@ -152,31 +227,6 @@ impl Matrix {
     }
 }
 
-/// The Backblaze/klauspost systematic encoding matrix for `k` data shards and
-/// `total = k + m` total shards: the full `total × k` Vandermonde matrix at
-/// the distinct points 0..total, right-multiplied by the inverse of its top
-/// k×k block. The result's top k rows are the identity (systematic: data
-/// shards pass through) and the bottom m rows generate parity.
-///
-/// Why this is MDS (any k of the k+m shards suffice): every k-row subset of a
-/// Vandermonde matrix at distinct points is itself a square Vandermonde matrix
-/// at distinct points, hence invertible (det = Π (x_i − x_j) ≠ 0); and
-/// right-multiplying all rows by one fixed invertible matrix preserves the
-/// invertibility of every row subset. Note the classic pitfall this
-/// construction avoids: *stacking* an identity on top of a raw Vandermonde
-/// matrix (instead of transforming the whole matrix) is famously NOT MDS
-/// (Plank's 2005 correction); the layer-4 erasure-pattern sweeps exist to
-/// catch exactly that class of bug.
-pub(crate) fn systematic(k: usize, total: usize) -> Matrix {
-    debug_assert!(k >= 1 && total > k && total <= 256);
-    let vm = Matrix::vandermonde(total, k);
-    let top = vm.sub_matrix(0, 0, k, k);
-    let top_inv = top
-        .invert()
-        .expect("top k x k of a distinct-point Vandermonde matrix is invertible");
-    vm.multiply(&top_inv)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +238,70 @@ mod tests {
         for n in 1..=8 {
             let i = Matrix::identity(n);
             assert_eq!(i.invert().unwrap(), i);
+        }
+    }
+
+    /// The Backblaze definition: Vandermonde × inverse of its top square.
+    fn systematic_by_inversion(k: usize, total: usize) -> Matrix {
+        let vm = Matrix::vandermonde(total, k);
+        let top_inv = vm.sub_matrix(0, 0, k, k).invert().unwrap();
+        vm.multiply(&top_inv)
+    }
+
+    /// The closed-form encoding matrix equals the Backblaze definition.
+    #[test]
+    fn systematic_matches_inversion_small() {
+        for k in 1..=8 {
+            for m in 1..=8 {
+                assert_eq!(
+                    systematic(k, k + m),
+                    systematic_by_inversion(k, k + m),
+                    "{k}+{m}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // hundreds of Gaussian eliminations; too slow under Miri
+    fn systematic_matches_inversion_wide() {
+        for k in 1..=255usize {
+            for m in [1, 256 - k] {
+                assert_eq!(
+                    systematic(k, k + m),
+                    systematic_by_inversion(k, k + m),
+                    "{k}+{m}"
+                );
+            }
+        }
+    }
+
+    /// Closed-form decode rows equal `encode rows × inverse of the source
+    /// rows` for random source sets, for data and parity targets alike.
+    #[test]
+    #[cfg_attr(miri, ignore)] // large Gaussian eliminations; too slow under Miri
+    fn decode_rows_match_inversion() {
+        let mut rng = StdRng::seed_from_u64(0x11D_1A6);
+        for &(k, m) in &[
+            (1usize, 1usize),
+            (4, 2),
+            (10, 4),
+            (17, 3),
+            (50, 20),
+            (128, 128),
+        ] {
+            let e = systematic_by_inversion(k, k + m);
+            for _ in 0..20 {
+                let mut points: Vec<usize> = (0..k + m).collect();
+                for i in 0..points.len() {
+                    let j = rng.random_range(i..points.len());
+                    points.swap(i, j);
+                }
+                let (sources, targets) = points.split_at(k);
+                let inverse = e.select_rows(sources).invert().unwrap();
+                let want = e.select_rows(targets).multiply(&inverse);
+                assert_eq!(interpolation_rows(sources, targets), want.data, "{k}+{m}");
+            }
         }
     }
 
