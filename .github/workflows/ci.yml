@@ -49,9 +49,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
 
-  # Force every kernel level the runner CPU supports and run the full suite
-  # under each, so the end-to-end suites (which follow RS_TURBO_FORCE) are
-  # exercised on every level, not just the fastest one this CPU auto-selects.
+  # Force every kernel level the runner CPU supports, with each algorithm, and
+  # run the full suite under each pair, so the end-to-end suites (which follow
+  # RS_TURBO_FORCE and RS_TURBO_ALGORITHM) exercise every level and both
+  # algorithms, not just the pair this CPU auto-selects.
   # A level the runner lacks is skipped with a notice rather than failing
   # (forcing an unsupported level intentionally panics in the crate).
   forced-levels-x86:
@@ -70,9 +71,11 @@ jobs:
               echo "::notice::skipping RS_TURBO_FORCE=$level (runner CPU lacks $f; AVX-512+GFNI is covered by the SDE job)"
               continue
             fi
-            echo "::group::RS_TURBO_FORCE=$level"
-            RS_TURBO_FORCE="$level" cargo test
-            echo "::endgroup::"
+            for algorithm in matrix fft; do
+              echo "::group::RS_TURBO_FORCE=$level RS_TURBO_ALGORITHM=$algorithm"
+              RS_TURBO_FORCE="$level" RS_TURBO_ALGORITHM="$algorithm" cargo test
+              echo "::endgroup::"
+            done
           done
 
   forced-levels-arm:
@@ -85,9 +88,11 @@ jobs:
         run: |
           set -euo pipefail
           for level in scalar neon; do
-            echo "::group::RS_TURBO_FORCE=$level"
-            RS_TURBO_FORCE="$level" cargo test
-            echo "::endgroup::"
+            for algorithm in matrix fft; do
+              echo "::group::RS_TURBO_FORCE=$level RS_TURBO_ALGORITHM=$algorithm"
+              RS_TURBO_FORCE="$level" RS_TURBO_ALGORITHM="$algorithm" cargo test
+              echo "::endgroup::"
+            done
           done
 
   msrv:

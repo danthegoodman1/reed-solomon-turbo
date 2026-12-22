@@ -5,8 +5,8 @@
 //! - verify() its own codeword,
 //! - survive an arbitrary <= m erasure pattern with an exact reconstruct
 //!   round-trip (data and parity), under the best kernel this CPU has
-//!   (AVX2+GFNI on the reference box) with AddressSanitizer watching the
-//!   real SIMD loads/stores.
+//!   (AVX2+GFNI on the reference box) and either algorithm, with
+//!   AddressSanitizer watching the real SIMD loads/stores.
 //!
 //! Shard counts are biased small (1..=48 each) for exec rate, with a 1-in-16
 //! escape up to the full 255 so extreme configurations keep appearing; the
@@ -15,7 +15,7 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use reed_solomon_turbo::ReedSolomon;
+use reed_solomon_turbo::{Algorithm, ReedSolomon};
 
 #[derive(Arbitrary, Debug)]
 struct Case {
@@ -23,6 +23,7 @@ struct Case {
     m_sel: u16,
     len_sel: u16,
     erase_seed: u64,
+    fft: bool,
     data: Vec<u8>,
 }
 
@@ -53,7 +54,9 @@ fuzz_target!(|case: Case| {
         }
     }
 
-    let turbo = ReedSolomon::new(k, m).expect("valid shard counts");
+    let turbo = ReedSolomon::new(k, m)
+        .expect("valid shard counts")
+        .with_algorithm(if case.fft { Algorithm::Fft } else { Algorithm::Matrix });
     let oracle = reed_solomon_erasure::galois_8::ReedSolomon::new(k, m).expect("oracle counts");
 
     let mut ours = shards.clone();

@@ -59,6 +59,14 @@
 //! Every level's correctness is certified in CI — natively, plus Intel SDE
 //! for the AVX-512 kernel and QEMU user-mode for the aarch64/NEON kernel.
 //!
+//! # Algorithms
+//!
+//! Encode and verify can use the coefficient matrix (`k·m` products per byte
+//! position) or an additive FFT (about `n·log2 n` for `n` shards). Both
+//! produce identical bytes. [`Algorithm::Auto`], the default, picks the faster
+//! one for the shard counts and SIMD level;
+//! [`ReedSolomon::with_algorithm`] overrides it.
+//!
 //! # Worker-pool lifecycle
 //!
 //! The worker pool is created lazily on the first parallel operation and
@@ -85,13 +93,14 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+mod fft;
 mod gf;
 mod kernels;
 mod matrix;
 mod par;
 mod rs;
 
-pub use rs::{Error, ReedSolomon};
+pub use rs::{Algorithm, Error, ReedSolomon};
 
 #[doc(hidden)]
 pub use kernels::KernelKind;
