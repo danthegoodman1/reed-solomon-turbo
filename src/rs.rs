@@ -33,8 +33,7 @@ const VERIFY_CHUNK: usize = 4096;
 
 /// Parity rows recomputed per verify kernel call ([`VERIFY_CHUNK`] bytes
 /// each); matches the widest K-const tile family so grouped calls stay on
-/// the fully unrolled kernels, and bounds the stack buffer at 16 KiB
-/// (worker stacks are 256 KiB).
+/// the fully unrolled kernels, and bounds the stack buffer at 16 KiB.
 const VERIFY_GROUP: usize = 4;
 
 /// Stack buffer for the parity an FFT verify recomputes. The FFT produces
