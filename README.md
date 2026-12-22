@@ -20,8 +20,8 @@ everything.
 - **Automatic multithreading** that stays byte-identical at any thread count,
   with a hot, self-parking worker pool. Small operations stay on the calling
   thread.
-- **Fast wide codes.** An additive FFT encodes and verifies codes such as
-  128+128 in O(n log n), with the same bytes as the matrix; see
+- **Fast wide codes.** An additive FFT encodes, verifies and reconstructs codes
+  such as 128+128 in O(n log n), with the same bytes as the matrix; see
   [Algorithms](#algorithms).
 - **Allocation-free hot paths.** All methods take `&self` and are thread-safe.
 - **Beats Go's `klauspost/reedsolomon`** single-process on every configuration
@@ -93,7 +93,7 @@ Errors are the single [`Error`] enum (`InvalidShardCounts`, `WrongShardCount`,
 `EmptyShards`, `ShardLengthMismatch`, `NotEnoughShards`); on error no shard is
 modified. Zero-length shards are rejected, matching `reed-solomon-erasure`.
 
-Reconstruction memoizes one coefficient block per distinct erasure pattern the
+Reconstruction memoizes one decode plan per distinct erasure pattern the
 first time that pattern is seen; every subsequent reconstruction of that
 pattern is allocation-free.
 
@@ -139,9 +139,10 @@ at construction and is not part of the stable API.
 
 ### Algorithms
 
-Encode and verify have two implementations that produce identical bytes:
+Every operation has two implementations that produce identical bytes:
 
-- **Matrix:** `k·m` products per byte position. Fastest for narrow codes.
+- **Matrix:** one product per input and output shard pair, `k·m` for an encode.
+  Fastest for narrow codes.
 - **FFT:** an additive FFT (Lin–Chung–Han) needing about `n·log2 n` products
   for `n` shards. Fastest for wide codes.
 
@@ -159,7 +160,9 @@ let rs = ReedSolomon::new(128, 128)?.with_algorithm(Algorithm::Fft);
 # Ok::<(), reed_solomon_turbo::Error>(())
 ```
 
-Reconstruction uses the matrix under every setting.
+Reconstruction chooses per erasure pattern. FFT decoding costs about the same
+however few shards are missing, so `Auto` uses it for heavy loss on wide codes:
+on AVX2+GFNI, 128+128 with about 60 or more shards missing.
 
 ## Performance
 
@@ -241,7 +244,8 @@ pooled layout. `Auto` picks the FFT for every row here.
 | 200+56 @ 1 MB | 55.2 ms | 19.6 ms | 2.8x | 11.2 ms | 5.31 ms | 2.1x |
 
 At 1 MB with every core busy, memory bandwidth limits both. Verify gains
-nearly as much as encode.
+nearly as much as encode. Rebuilding the most shards a code can lose, on one
+thread at 64 KB, gains 1.2x at 64+64, 1.5x at 200+56 and 2.1x at 128+128.
 
 ### Apple Silicon (aarch64 / NEON)
 
@@ -299,7 +303,7 @@ fails on specific erasure patterns. This crate is certified in depth, and the
 `unsafe` used by the SIMD kernels and the thread pool is confined to two
 audited modules.
 
-- **82 tests** (80 unit/integration functions plus two doc examples), run
+- **86 tests** (84 unit/integration functions plus two doc examples), run
   under **every kernel level** the CPU supports via a forced per-level matrix
   (`scalar`, `ssse3`, `avx2`, `gfni`, `avx512`, `neon`).
 - **FFT against matrix:** the FFT's coefficients equal the matrix's for all

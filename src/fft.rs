@@ -48,6 +48,8 @@ pub(crate) enum Kind {
     Forward2,
     /// `a + u·b`.
     MulAdd,
+    /// `a + u·b + v·c + w·d`.
+    MulAdd3,
     /// `u·a`.
     Mul,
     /// `a + b`.
@@ -60,6 +62,7 @@ impl Kind {
         match self {
             Kind::Inverse4 | Kind::Forward4 => (4, 4),
             Kind::Inverse2 | Kind::Forward2 => (2, 2),
+            Kind::MulAdd3 => (4, 1),
             Kind::MulAdd | Kind::Add => (2, 1),
             Kind::Mul => (1, 1),
         }
@@ -69,7 +72,7 @@ impl Kind {
     fn cost(self) -> usize {
         match self {
             Kind::Inverse4 | Kind::Forward4 => 4,
-            Kind::Inverse2 | Kind::Forward2 => 2,
+            Kind::Inverse2 | Kind::Forward2 | Kind::MulAdd3 => 2,
             Kind::MulAdd | Kind::Mul | Kind::Add => 1,
         }
     }
@@ -169,6 +172,45 @@ impl Program {
         }
         b.finish(&parity[..m])
     }
+
+    /// The program rebuilding the shards `missing` from the k shards
+    /// `chosen`, for a code of `total` shards. Rows follow the order of the
+    /// two slices.
+    ///
+    /// Let f be the data polynomial, E the points of `0..n` outside `chosen`
+    /// (n is `total` rounded up to a power of two), and Λ the polynomial with
+    /// roots E. The product f·Λ has degree < n and is known on all of `0..n`:
+    /// zero on E, `f·Λ` on `chosen`. An inverse transform gives its
+    /// coefficients. At a point e of E its derivative is `f(e)·Λ'(e)`, so
+    /// differentiating, transforming forward and dividing by `Λ'(e)` yields
+    /// f(e).
+    pub(crate) fn decode(total: usize, chosen: &[usize], missing: &[usize]) -> Self {
+        let n = total.next_power_of_two();
+        let mut erased = vec![true; n];
+        for &c in chosen {
+            erased[c] = false;
+        }
+        // The log of Π (x − e) over E without x: Λ(x) at a chosen x, Λ'(x) at
+        // an erased x. LOG[0] is 0, so e = x adds nothing.
+        let roots: Vec<usize> = (0..n).filter(|&e| erased[e]).collect();
+        let locator_log = |x: usize| {
+            let sum: usize = roots.iter().map(|&e| usize::from(gf::LOG[x ^ e])).sum();
+            sum % 255
+        };
+        let mut b = Builder::new(chosen.len());
+        let mut values = vec![ZERO; n];
+        for (input, &c) in b.inputs().into_iter().zip(chosen) {
+            values[c] = b.mul(gf::EXP[locator_log(c)], input);
+        }
+        let coefficients = b.inverse(&values, 0);
+        let derivative = b.differentiate(&coefficients);
+        let values = b.forward(&derivative, 0);
+        let outputs: Vec<Value> = missing
+            .iter()
+            .map(|&e| b.mul(gf::EXP[255 - locator_log(e)], values[e]))
+            .collect();
+        b.finish(&outputs)
+    }
 }
 
 /// `ŝ_j(x)` for every level j and point x (module docs).
@@ -187,6 +229,20 @@ fn subspace_polynomials() -> &'static [[u8; 256]; 8] {
             }
         }
         table
+    })
+}
+
+/// The derivative of `ŝ_j` for every level j. It is a constant, because a
+/// GF(2)-linear polynomial has only `x^(2^i)` terms.
+fn subspace_derivatives() -> [u8; 8] {
+    // The x coefficient of s_{j+1} = s_j² + s_j(2^j)·s_j is s_j(2^j) times
+    // that of s_j, and ŝ_j divides it by s_j(2^j).
+    let mut coefficient = 1;
+    core::array::from_fn(|j| {
+        let top = (0..1usize << j).fold(1u8, |p, a| gf::mul(p, ((1 << j) ^ a) as u8));
+        let normalized = gf::mul(coefficient, gf::inv(top));
+        coefficient = gf::mul(coefficient, top);
+        normalized
     })
 }
 
@@ -259,6 +315,39 @@ impl Builder {
             (_, 1, _) => self.add(a, b),
             _ => self.push(Kind::MulAdd, [f, 0, 0], [a, b, ZERO, ZERO])[0],
         }
+    }
+
+    /// `a + Σ f·b` over `terms`.
+    fn mul_add_all(&mut self, mut a: Value, terms: &[(u8, Value)]) -> Value {
+        for group in terms.chunks(3) {
+            a = match *group {
+                [(u, b), (v, c), (w, d)] if a != ZERO => {
+                    self.push(Kind::MulAdd3, [u, v, w], [a, b, c, d])[0]
+                }
+                _ => group.iter().fold(a, |a, &(f, b)| self.mul_add(a, f, b)),
+            };
+        }
+        a
+    }
+
+    /// Coefficients of `p' + p`, where p has `coefficients`.
+    ///
+    /// By the product rule `X_i' = Σ ŝ_b'·X_(i − 2^b)` over the set bits b of
+    /// i. The decoder reads the result only where p is zero, so including p
+    /// is harmless, and it gives every sum a row to accumulate onto.
+    fn differentiate(&mut self, coefficients: &[Value]) -> Vec<Value> {
+        let n = coefficients.len();
+        let slopes = subspace_derivatives();
+        (0..n)
+            .map(|i| {
+                let terms: Vec<(u8, Value)> = (0..n.trailing_zeros() as usize)
+                    .filter(|b| i >> b & 1 == 0)
+                    .map(|b| (slopes[b], coefficients[i | 1 << b]))
+                    .filter(|&(_, v)| v != ZERO)
+                    .collect();
+                self.mul_add_all(coefficients[i], &terms)
+            })
+            .collect()
     }
 
     fn inverse2(&mut self, a: Value, b: Value, f: u8) -> (Value, Value) {
@@ -575,6 +664,9 @@ mod tests {
                         b ^= a;
                     }
                     Kind::MulAdd => a ^= u[usize::from(b)],
+                    Kind::MulAdd3 => {
+                        a ^= u[usize::from(b)] ^ v[usize::from(c)] ^ w[usize::from(d)];
+                    }
                     Kind::Mul => a = u[usize::from(a)],
                     Kind::Add => a ^= b,
                 }
@@ -638,5 +730,58 @@ mod tests {
                 });
             }
         });
+    }
+
+    fn check_decode(total: usize, chosen: &[usize], missing: &[usize]) {
+        let program = Program::decode(total, chosen, missing);
+        assert!(
+            coefficients(&program) == matrix::interpolation_rows(chosen, missing),
+            "total={total} chosen={chosen:?} missing={missing:?}"
+        );
+    }
+
+    /// Every way to lose `total − k` shards.
+    #[test]
+    fn decode_matches_matrix_every_pattern_small() {
+        let max = if cfg!(miri) { 5 } else { 10 };
+        for total in 2..=max {
+            for present in 1u32..(1 << total) - 1 {
+                let (chosen, missing): (Vec<usize>, Vec<usize>) =
+                    (0..total).partition(|i| present >> i & 1 == 1);
+                check_decode(total, &chosen, &missing);
+            }
+        }
+    }
+
+    /// Random patterns on wide codes, including shards that are present but
+    /// unused and missing shards nobody asked for.
+    #[test]
+    #[cfg_attr(miri, ignore)] // slow under Miri
+    fn decode_matches_matrix_wide() {
+        use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+        let mut rng = StdRng::seed_from_u64(0xDEC0DE);
+        for (k, total) in [
+            (16, 32),
+            (20, 32),
+            (50, 70),
+            (64, 128),
+            (100, 150),
+            (128, 256),
+            (200, 256),
+            (255, 256),
+            (1, 256),
+        ] {
+            for _ in 0..40 {
+                let mut order: Vec<usize> = (0..total).collect();
+                order.shuffle(&mut rng);
+                let (chosen, rest) = order.split_at_mut(k);
+                chosen.sort_unstable();
+                let missing = &mut rest[..(total - k).div_ceil(2)];
+                missing.sort_unstable();
+                check_decode(total, chosen, missing);
+                rest.sort_unstable();
+                check_decode(total, chosen, rest);
+            }
+        }
     }
 }

@@ -134,6 +134,16 @@ unsafe fn run_strip<V: Vector>(ops: &[Op], rows: *const *mut u8, len: usize) {
                         x += V::WIDTH;
                     }
                 }
+                Kind::MulAdd3 => {
+                    let (u, v, w) = (V::factor(fu), V::factor(fv), V::factor(fw));
+                    while x < len {
+                        let a = V::load(s0.add(x)).xor(V::load(s1.add(x)).mul(u));
+                        let b = V::load(s2.add(x)).mul(v);
+                        let c = V::load(s3.add(x)).mul(w);
+                        a.xor(b.xor(c)).store(d0.add(x));
+                        x += V::WIDTH;
+                    }
+                }
                 Kind::Mul => {
                     let u = V::factor(fu);
                     while x < len {
@@ -160,33 +170,61 @@ impl KernelKind {
     /// level on the reference box. AVX-512 and NEON borrow the factor of the
     /// level that multiplies the same way.
     pub(crate) fn fft_products(self, program: &Program) -> usize {
+        self.cost_in_products(program.cost())
+    }
+
+    fn cost_in_products(self, cost: usize) -> usize {
         let tenths = match self {
             KernelKind::Scalar => 10,
             KernelKind::Avx2 => 15,
             KernelKind::Ssse3 | KernelKind::Neon => 17,
             KernelKind::Avx2Gfni | KernelKind::Avx512Gfni => 28,
         };
-        program.cost() * tenths / 10
+        cost * tenths / 10
+    }
+
+    /// Fewest data shards for which `Auto` considers the FFT. Below it the
+    /// matrix kernel holds every input in registers, which the products model
+    /// does not capture. `None` keeps the level on the matrix: neither
+    /// AVX-512 nor NEON has been timed on real hardware.
+    fn fft_min_data(self) -> Option<usize> {
+        match self {
+            KernelKind::Scalar => Some(1),
+            KernelKind::Ssse3 | KernelKind::Avx2 => Some(4),
+            KernelKind::Avx2Gfni => Some(16),
+            KernelKind::Avx512Gfni | KernelKind::Neon => None,
+        }
     }
 
     /// The encode FFT for `k + m` where it beats the matrix at this level.
-    ///
-    /// AVX-512 and NEON stay on the matrix: neither has been timed on real
-    /// hardware.
     pub(crate) fn encode_fft(self, k: usize, m: usize) -> Option<Program> {
-        // With fewer data shards the matrix kernel holds every input in
-        // registers, which the products model does not capture.
-        let min_data = match self {
-            KernelKind::Scalar => 1,
-            KernelKind::Ssse3 | KernelKind::Avx2 => 4,
-            KernelKind::Avx2Gfni => 16,
-            KernelKind::Avx512Gfni | KernelKind::Neon => return None,
-        };
-        if k < min_data {
+        if k < self.fft_min_data()? {
             return None;
         }
         let program = Program::encode(k, m);
         (self.fft_products(&program) <= k * m).then_some(program)
+    }
+
+    /// The FFT rebuilding `missing` from `chosen` (see [`Program::decode`])
+    /// where it beats the matrix at this level. It costs about the same
+    /// however few shards are missing, so it wins when many are.
+    pub(crate) fn decode_fft(
+        self,
+        total: usize,
+        chosen: &[usize],
+        missing: &[usize],
+    ) -> Option<Program> {
+        let (k, products) = (chosen.len(), chosen.len() * missing.len());
+        // Compiling takes longer than a small matrix decode, so stop early when
+        // the matrix would beat even the cheapest FFT decodes, which cost about
+        // 5/8·n·log2 n.
+        let n = total.next_power_of_two();
+        let least = n * n.ilog2() as usize * 5 / 8;
+        if k < self.fft_min_data()? || products < self.cost_in_products(least) {
+            return None;
+        }
+        let program = Program::decode(total, chosen, missing);
+        (self.fft_products(&program) <= products).then_some(program)
     }
 
     /// Computes `outputs` from `inputs` by running `program` at this level.
@@ -636,6 +674,27 @@ mod tests {
         }
         for (k, m) in [(2, 1), (4, 2), (10, 4), (17, 3), (10, 30), (200, 4)] {
             assert!(!fft(KernelKind::Avx2Gfni, k, m), "{k}+{m}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // safe arithmetic only; slow under Miri
+    fn auto_decodes_heavy_loss_with_the_fft() {
+        // Lose the first `lost` shards of a k + m code.
+        let fft = |kind: KernelKind, k: usize, m: usize, lost: usize| {
+            let chosen: Vec<usize> = (lost..lost + k).collect();
+            let missing: Vec<usize> = (0..lost).collect();
+            kind.decode_fft(k + m, &chosen, &missing).is_some()
+        };
+        for (k, m) in [(128, 128), (200, 56)] {
+            assert!(fft(KernelKind::Avx2Gfni, k, m, m), "{k}+{m}");
+            assert!(fft(KernelKind::Avx2, k, m, m), "{k}+{m}");
+            assert!(!fft(KernelKind::Avx2Gfni, k, m, 2), "{k}+{m}");
+            assert!(!fft(KernelKind::Avx512Gfni, k, m, m), "{k}+{m}");
+            assert!(!fft(KernelKind::Neon, k, m, m), "{k}+{m}");
+        }
+        for (k, m) in [(4, 2), (10, 4), (17, 3), (50, 20)] {
+            assert!(!fft(KernelKind::Avx2Gfni, k, m, m), "{k}+{m}");
         }
     }
 }
