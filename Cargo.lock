@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "reed-solomon-turbo"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rand",
  "reed-solomon-erasure",
