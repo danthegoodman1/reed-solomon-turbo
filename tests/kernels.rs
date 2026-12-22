@@ -358,6 +358,54 @@ fn nt_streaming_path_differential() {
     }
 }
 
+/// Operations split into L2-sized position strips, and the batched-input
+/// route the GFNI kernel takes past 64 inputs. Rows run past several strips
+/// and end in an odd tail. The oracle is the scalar kernel one output row at
+/// a time, which makes a single input pass and so never splits.
+#[test]
+#[cfg_attr(miri, ignore)] // large buffers; SIMD levels are skipped under Miri anyway
+fn strip_split_and_batched_inputs_differential() {
+    let shapes: &[(usize, usize)] = &[
+        (2, 5),
+        (12, 33),
+        (13, 11),
+        (50, 20),
+        (64, 12),
+        (65, 1),
+        (65, 12),
+        (100, 4),
+        (200, 56),
+    ];
+    let mut rng = StdRng::seed_from_u64(0x11D_57B1);
+    let scalar = ReedSolomon::new_with_kernel(2, 1, KernelKind::Scalar).unwrap();
+    for &(k, m) in shapes {
+        for len in [100usize, 4096, (3 << 20) / (k + m) + 33] {
+            let inputs = random_shards(&mut rng, k, len);
+            let outputs = random_shards(&mut rng, m, len);
+            let coeffs: Vec<u8> = (0..k * m).map(|i| (i * 89 + 7) as u8).collect();
+            for accumulate in [false, true] {
+                let want: Vec<Vec<u8>> = (0..m)
+                    .flat_map(|o| {
+                        let row = &coeffs[o * k..(o + 1) * k];
+                        run_raw(&scalar, &outputs[o..o + 1], &inputs, row, accumulate)
+                    })
+                    .collect();
+                for kind in ALL_KERNELS {
+                    if !kind.supported() {
+                        continue; // skip notice printed by the selection test
+                    }
+                    let rs = ReedSolomon::new_with_kernel(2, 1, kind).unwrap();
+                    let got = run_raw(&rs, &outputs, &inputs, &coeffs, accumulate);
+                    assert!(
+                        got == want,
+                        "{kind:?} k={k} m={m} len={len} acc={accumulate}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// PLAN.md R2/5D: the cache-set-conflict robust path (strip-mined narrow
 /// tiles), exercised deterministically. Rows are laid out at page-aligned
 /// strides inside one buffer, so every row shares L1 set bits [11:6] and

@@ -127,7 +127,8 @@ at construction and is not part of the stable API.
 > **AVX-512 note.** The cache-set-conflict-avoiding "robust" kernel route —
 > the one that removes the naive-allocation small-shard sensitivity described
 > below — exists **only in the AVX2+GFNI kernel**. Real AVX-512 hardware
-> retains the pre-hardening naive-layout sensitivity. The reference machine has
+> retains the pre-hardening naive-layout sensitivity. The batched-input route
+> for more than 64 data shards is likewise AVX2+GFNI only. The reference machine has
 > no AVX-512, so the AVX-512+GFNI kernel is certified for **correctness** under
 > Intel SDE and its **performance has only been validated opportunistically**,
 > not on native AVX-512 silicon.
@@ -252,7 +253,7 @@ fails on specific erasure patterns. This crate is certified in depth, and the
 `unsafe` used by the SIMD kernels and the thread pool is confined to two
 audited modules.
 
-- **72 tests** (71 unit/integration functions plus the crate-level doc
+- **74 tests** (73 unit/integration functions plus the crate-level doc
   example), run under **every kernel level** the CPU supports via a forced
   per-level matrix (`scalar`, `ssse3`, `avx2`, `gfni`, `avx512`, `neon`).
 - **Golden differential** vs `klauspost/reedsolomon`: byte-identity against

@@ -22,11 +22,15 @@
 //!   input vectors are held in registers per position block while every
 //!   output row streams through once — inputs are read exactly once per
 //!   call (e.g. 10+30 encode: 10 reads + 30 writes instead of 3 passes).
-//! - **Output-major** (`k > IN_MAJOR_MAX_K`): tiles of up to [`MAX_TILE`]
-//!   output rows keep their accumulators in registers across one full
-//!   dynamic-`k` pass over all inputs per position block, so outputs are
-//!   written exactly once and inputs are re-read only `ceil(m / MAX_TILE)`
-//!   times.
+//! - **Output-major** (`IN_MAJOR_MAX_K < k <= MAX_STREAMS`): tiles of up to
+//!   [`MAX_TILE`] output rows keep their accumulators in registers across
+//!   one full dynamic-`k` pass over all inputs per position block, so
+//!   outputs are written exactly once and inputs are re-read only
+//!   `ceil(m / MAX_TILE)` times. The dispatcher splits long multi-tile
+//!   operations into L2-sized strips, so those re-reads hit L2.
+//! - **Batched strip tiles** ([`strip_tiles`], `k > MAX_STREAMS`): more
+//!   inputs than the hardware prefetchers can stream at once are read in
+//!   batches of [`IN_MAJOR_MAX_K`], accumulating through the outputs.
 //! - **Robust strip tiles** ([`strip_tiles`], PLAN.md R2/5D): when the
 //!   input-major/output-major shapes meet a cache-set-hostile row layout
 //!   (naive page-aligned shard allocations — see [`set_conflict`]), the
@@ -59,7 +63,7 @@
 use core::arch::x86_64::*;
 use core::mem::MaybeUninit;
 
-use super::MAX_ROWS;
+use super::{MAX_ROWS, strip_len, strip_len_ws};
 use crate::gf::GFNI_AFFINE;
 
 /// Vector width in bytes.
@@ -104,14 +108,6 @@ const NT_TOTAL_MIN: usize = 8 << 20;
 /// so the exact value is uncritical as long as it sits between them.
 const CONFLICT_WAYS: usize = 12;
 
-/// Working-set budget (bytes, all rows together) of one position strip in
-/// the strip-mined pass ([`strip_tiles`]) when the strip's rows are
-/// **re-read** — a shape that batches inputs (`k > IN_MAJOR_MAX_K`) or
-/// tiles a wide output (`m > tw`) touches each strip more than once. Sized
-/// so those re-touches stay L2-resident (3 MiB P-core L2 / 1 MiB-per-core
-/// E-cluster share on the reference box) instead of returning to DRAM.
-const STRIP_WS: usize = 1 << 20;
-
 /// Working-set budget for a strip whose rows are each touched **exactly
 /// once** — the single-input-pass k-const band (`k <= IN_MAJOR_MAX_K`,
 /// one output tile, so inputs are read once and NT outputs written once,
@@ -125,25 +121,13 @@ const STRIP_WS: usize = 1 << 20;
 /// steadies it at ~219-228 µs while reconstruct stays ~205 µs.
 const STRIP_WS_ONCE: usize = 7 << 19;
 
-/// Floor for the strip length, keeping per-strip tile-call overhead
-/// negligible even at extreme row counts (256 rows × 8 KiB ≈ 2 MiB still
-/// roughly honors the L2 budget).
-const STRIP_MIN: usize = 8 << 10;
-
-/// Strip length for `rows` total rows under a working-set `budget`: the
-/// largest 64-byte multiple whose all-rows footprint honors it, floored
-/// at [`STRIP_MIN`].
-#[inline]
-fn strip_len_ws(rows: usize, budget: usize) -> usize {
-    ((budget / rows.max(1)).max(STRIP_MIN)) & !63
-}
-
-/// Strip length for `rows` total rows: the largest 64-byte multiple whose
-/// all-rows footprint honors [`STRIP_WS`], floored at [`STRIP_MIN`].
-#[inline]
-fn strip_len(rows: usize) -> usize {
-    strip_len_ws(rows, STRIP_WS)
-}
+/// Most inputs [`out_major`] streams at once. Beyond this the hardware
+/// prefetchers lose track of the interleaved streams, so wider operations
+/// take [`strip_tiles`], which reads the inputs in small batches. Measured
+/// single-thread on the reference box, `out_major` vs batches of
+/// [`IN_MAJOR_MAX_K`]: 200+4 @ 1 MB 20.3 vs 6.8 ms, 200+56 @ 4 KB 258 vs
+/// 185 µs. At 50 inputs the two are level, within 10% either way by layout.
+const MAX_STREAMS: usize = 64;
 
 /// Input rows per batch in the robust strip-mined pass ([`strip_tiles`]).
 /// Sized so that one batch's input lines plus one tile's output lines at a
@@ -542,7 +526,9 @@ unsafe fn dispatch<const NT: bool>(
             // 5D — the k-const band (e.g. aliased 10+4 reconstruct/encode),
             // whose whole-row k-const kernels TLB-thrash under aliasing
             // (208 <-> 253 µs per-process flip -> steady ~211 µs).
-            strip_tiles::<NT>(outputs, ins, k, coeffs, accumulate, len);
+            strip_tiles::<NT>(outputs, ins, k, coeffs, accumulate, len, ROBUST_BATCH);
+        } else if k > MAX_STREAMS {
+            strip_tiles::<NT>(outputs, ins, k, coeffs, accumulate, len, IN_MAJOR_MAX_K);
         } else if k <= IN_MAJOR_MAX_K && m <= KCONST_MAX_M {
             // Few inputs, few outputs, benign layout: the input loop is
             // fully unrolled at a fixed padded width (padding repeats
@@ -563,11 +549,13 @@ unsafe fn dispatch<const NT: bool>(
 const PF_DIST: usize = 2048;
 
 /// Strip-mined narrow-tile pass for cache-set-hostile layouts (PLAN.md
-/// R2 / 5D): positions are processed in [`strip_len`]-sized strips;
-/// within a strip, output rows are covered by tiles of at most
-/// [`ROBUST_TILE`] rows, and inputs by column batches of at most
-/// [`IN_MAJOR_MAX_K`] rows (partial sums accumulate through the output
-/// rows between batches). Every tile is a fully input-unrolled K-const
+/// R2 / 5D) and for more inputs than [`MAX_STREAMS`]: positions are
+/// processed in [`strip_len`]-sized strips; within a strip, output rows are
+/// covered by tiles of at most [`ROBUST_TILE`] rows, and inputs by column
+/// batches of at most `batch` rows (partial sums accumulate through the
+/// output rows between batches). `batch` is [`ROBUST_BATCH`] when the rows
+/// alias and [`IN_MAJOR_MAX_K`] when they do not; operations with
+/// `k <= IN_MAJOR_MAX_K` always take their inputs in one batch. Every tile is a fully input-unrolled K-const
 /// tile — 64-byte whole-line blocks, accumulators in registers.
 /// Properties, measured on the reference box:
 ///
@@ -594,7 +582,7 @@ const PF_DIST: usize = 2048;
 ///
 /// # Safety
 /// avx2+gfni present; shapes validated; `ins` holds `k` valid input
-/// pointers.
+/// pointers; `1 <= batch <= IN_MAJOR_MAX_K`.
 #[target_feature(enable = "avx2,gfni")]
 unsafe fn strip_tiles<const NT: bool>(
     outputs: &mut [&mut [u8]],
@@ -603,6 +591,7 @@ unsafe fn strip_tiles<const NT: bool>(
     coeffs: &[u8],
     accumulate: bool,
     len: usize,
+    batch: usize,
 ) {
     // SAFETY: pointer tables sized by the module invariants; see contract.
     unsafe {
@@ -631,7 +620,7 @@ unsafe fn strip_tiles<const NT: bool>(
         //   re-reads for a per-position live-line count within
         //   associativity (many output rows can't all stay resident).
         // - `k > IN_MAJOR_MAX_K` (e.g. 50+20): bound the *input* streams to
-        //   ROBUST_BATCH and accumulate across batches (regular stores —
+        //   `batch` and accumulate across batches (regular stores —
         //   the read-back defeats NT, and `m > KCONST_MAX_M` there anyway),
         //   with a full-width output tile.
         let single_input_pass = k <= IN_MAJOR_MAX_K;
@@ -643,7 +632,7 @@ unsafe fn strip_tiles<const NT: bool>(
         let cap = if single_input_pass {
             IN_MAJOR_MAX_K
         } else {
-            ROBUST_BATCH
+            batch
         };
         // When every row is touched exactly once — a single input batch
         // (`single_input_pass`) feeding a single output tile (`m <= tw`),
