@@ -155,16 +155,18 @@ unsafe fn run_strip<V: Vector>(ops: &[Op], rows: *const *mut u8, len: usize) {
 
 impl KernelKind {
     /// How many GF products the matrix kernel computes in the time this level
-    /// takes to run `program`, per byte position. The factors come from
-    /// timing both algorithms on 408 shapes on the reference box. AVX-512 and
-    /// NEON borrow the factor of the level that multiplies the same way.
+    /// takes to run `program`, per byte position. Fitted, together with
+    /// `Kind::cost`, to timings of both algorithms on some 400 shapes per
+    /// level on the reference box. AVX-512 and NEON borrow the factor of the
+    /// level that multiplies the same way.
     pub(crate) fn fft_products(self, program: &Program) -> usize {
-        let halves = match self {
-            KernelKind::Scalar => 2,
-            KernelKind::Ssse3 | KernelKind::Avx2 | KernelKind::Neon => 3,
-            KernelKind::Avx2Gfni | KernelKind::Avx512Gfni => 6,
+        let tenths = match self {
+            KernelKind::Scalar => 10,
+            KernelKind::Avx2 => 15,
+            KernelKind::Ssse3 | KernelKind::Neon => 17,
+            KernelKind::Avx2Gfni | KernelKind::Avx512Gfni => 28,
         };
-        program.cost() * halves / 2
+        program.cost() * tenths / 10
     }
 
     /// The encode FFT for `k + m` where it beats the matrix at this level.

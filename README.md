@@ -147,9 +147,9 @@ Encode and verify have two implementations that produce identical bytes:
 
 `Algorithm::Auto` picks per codec from the shard counts and SIMD level. On
 AVX2+GFNI it uses the FFT from 16 data shards up, once there is enough parity:
-16+16, 64+64 and 200+56 qualify, 10+4 and 50+20 stay on the matrix. Without
-GFNI, products cost more and the FFT starts sooner, at 10+4 on AVX2. AVX-512
-and NEON always use the matrix under `Auto`, because the FFT has yet to be
+16+16, 50+20 and 200+56 qualify, 10+4 and 10+30 stay on the matrix. Without
+GFNI, products cost more and the FFT starts sooner, at 12+4 on AVX2. AVX-512 and
+NEON always use the matrix under `Auto`, because the FFT has yet to be
 timed on that hardware. If you run wide codes there, measure both:
 
 ```rust

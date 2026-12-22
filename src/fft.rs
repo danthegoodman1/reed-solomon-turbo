@@ -65,12 +65,12 @@ impl Kind {
         }
     }
 
-    /// Relative run time, about half the kind's row loads and stores.
+    /// Relative run time, fitted with `KernelKind::fft_products`.
     fn cost(self) -> usize {
         match self {
             Kind::Inverse4 | Kind::Forward4 => 4,
-            Kind::Inverse2 | Kind::Forward2 | Kind::MulAdd => 2,
-            Kind::Mul | Kind::Add => 1,
+            Kind::Inverse2 | Kind::Forward2 => 2,
+            Kind::MulAdd | Kind::Mul | Kind::Add => 1,
         }
     }
 }
