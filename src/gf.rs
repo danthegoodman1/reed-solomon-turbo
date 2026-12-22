@@ -59,8 +59,8 @@ const EXP_LOG: ([u8; 512], [u8; 256]) = build_exp_log();
 /// `EXP[i] = 2^(i mod 255)`; doubled so exponent sums up to 508 index directly.
 pub(crate) static EXP: [u8; 512] = EXP_LOG.0;
 
-/// `LOG[a]` = discrete log of `a` base 2, for `a != 0`. `LOG[0]` is a
-/// meaningless 0 sentinel; callers must handle zero before indexing.
+/// `LOG[a]` = discrete log of `a` base 2, for `a != 0`. Zero has no log;
+/// `LOG[0]` is 0, so a zero factor drops out of a sum of logs.
 pub(crate) static LOG: [u8; 256] = EXP_LOG.1;
 
 const fn build_mul() -> [[u8; 256]; 256] {
@@ -154,12 +154,14 @@ pub(crate) static MUL_LO: [[u8; 16]; 256] = NIBBLES.0;
 pub(crate) static MUL_HI: [[u8; 16]; 256] = NIBBLES.1;
 
 /// GF(2^8) product via the compile-time table.
+#[cfg(test)]
 #[inline]
 pub(crate) fn mul(a: u8, b: u8) -> u8 {
     MUL[a as usize][b as usize]
 }
 
 /// Multiplicative inverse. `a` must be nonzero.
+#[cfg(test)]
 #[inline]
 pub(crate) fn inv(a: u8) -> u8 {
     debug_assert_ne!(a, 0, "zero has no inverse");
@@ -169,6 +171,7 @@ pub(crate) fn inv(a: u8) -> u8 {
 /// `a^n` with the same conventions as klauspost's `galExp`: `a^0 = 1` for
 /// every `a` (including 0, giving the Vandermonde matrix its ones column) and
 /// `0^n = 0` for `n > 0`.
+#[cfg(test)]
 pub(crate) fn exp_pow(a: u8, n: usize) -> u8 {
     if n == 0 {
         return 1;

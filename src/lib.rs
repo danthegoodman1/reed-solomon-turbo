@@ -8,7 +8,7 @@
 //!
 //! Zero runtime dependencies. All methods take `&self` and are thread-safe;
 //! hot paths are allocation-free (the first reconstruction of a previously
-//! unseen erasure pattern memoizes one inverted matrix). Large operations
+//! unseen erasure pattern memoizes its decode coefficients). Large operations
 //! are automatically split across threads — byte-identical results at any
 //! thread count, capped via [`ReedSolomon::with_max_threads`]; small
 //! operations always stay on the calling thread.

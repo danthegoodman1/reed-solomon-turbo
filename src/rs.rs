@@ -8,7 +8,6 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use crate::gf;
 use crate::kernels::{EncPlan, KernelKind, RowVec};
 use crate::matrix::{self, Matrix};
 use crate::par;
@@ -82,13 +81,13 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// 256-bit bitmap of which shard indices are present; the inversion-cache
+/// 256-bit bitmap of which shard indices are present; the decode-plan cache
 /// key. The decode plan is a pure function of this bitmap (plus the encoder
 /// configuration), because the k source rows are always the first k present
 /// shards in ascending order.
 type PresentSet = [u64; 4];
 
-/// Cached result of inverting the decode submatrix for one erasure pattern.
+/// Cached decode coefficients for one erasure pattern.
 #[derive(Debug)]
 struct DecodePlan {
     /// Row-major kernel coefficient block over the first `data` present
@@ -96,8 +95,8 @@ struct DecodePlan {
     /// order), then one row per missing parity shard (ascending). A single
     /// kernel application of this block onto the present shards reproduces
     /// every missing shard — missing parity is expressed directly over the
-    /// present shards (parity row × inverted decode matrix), so
-    /// reconstruction never needs a second pass over the data.
+    /// present shards, so reconstruction never needs a second pass over the
+    /// data.
     rows: Vec<u8>,
     /// Number of leading rows that regenerate missing data shards.
     missing_data: usize,
@@ -114,9 +113,9 @@ struct DecodePlan {
 ///
 /// All methods take `&self` and are safe to call concurrently from multiple
 /// threads. Hot paths perform no heap allocation, with one exception: the
-/// first time a given erasure pattern is reconstructed, the inverted decode
-/// matrix is computed and memoized (subsequent reconstructions of that
-/// pattern are allocation-free). That inversion cache is unbounded: it keeps
+/// first time a given erasure pattern is reconstructed, its decode
+/// coefficients are computed and memoized (subsequent reconstructions of that
+/// pattern are allocation-free). That plan cache is unbounded: it keeps
 /// one small entry per distinct erasure pattern seen over the codec's
 /// lifetime (a revised caching strategy is planned for a later phase).
 ///
@@ -152,7 +151,7 @@ pub struct ReedSolomon {
     /// Cap on threads per operation, caller included (`usize::MAX` = no
     /// cap beyond auto sizing); see [`with_max_threads`](Self::with_max_threads).
     max_threads: usize,
-    /// Erasure-pattern inversion cache; see [`DecodePlan`].
+    /// Erasure-pattern plan cache; see [`DecodePlan`].
     plans: RwLock<HashMap<PresentSet, Arc<DecodePlan>>>,
 }
 
@@ -624,23 +623,21 @@ impl ReedSolomon {
     /// pattern. The only allocating path reachable from reconstruction, and
     /// only on the first sighting of a pattern.
     ///
-    /// Strategy (PLAN.md 5B), measured on the Arrow Lake reference box at
-    /// 4 KB shards, single thread, medians of a pinned steady-state loop:
+    /// The cache is a `RwLock<HashMap>` holding every pattern seen. Measured
+    /// on the Arrow Lake reference box at 4 KB shards, single thread, medians
+    /// of a pinned loop:
     ///
-    /// - `RwLock<HashMap>` (this code): 10+4 reconstruct 710 ns with one
-    ///   hot pattern, 778 ns rotating all 1,001 four-missing patterns
-    ///   (every pattern cached), 1.55 µs first sighting (plan build);
-    ///   4+2 reconstruct ~172 ns.
-    /// - No cache (recompute per call): 1.24 µs hot / 1.46 µs rotating at
-    ///   10+4 (+74%), 260 ns at 4+2 (+51%, behind klauspost) — rejected.
-    /// - `HashMap` with a cheap multiply-fold hasher instead of SipHash:
-    ///   724 ns hot / 787 ns rotating — indistinguishable (the lookup
-    ///   cost is the lock and `Arc` traffic, not hashing) — rejected as
-    ///   added code for no measured gain.
+    /// | | hot pattern | rotating all max-loss patterns | first sighting |
+    /// | --- | --- | --- | --- |
+    /// | 4+2 | 170 ns | 178 ns | 242 ns |
+    /// | 10+4 | 798 ns | 848 ns | 1,058 ns |
     ///
-    /// The rotating scenario shows the unbounded map stays fast at
-    /// realistic pattern populations (an entry is ~100 bytes; even the
-    /// full 1,470-pattern population of a 10+4 code is ~150 KB).
+    /// Caching pays because a plan costs O(k² + k·missing) lookups, which
+    /// grows past the kernel's own time on small shards of wide codes. The
+    /// rotating column shows the unbounded map stays fast at realistic
+    /// pattern populations (an entry is ~100 bytes; even the full
+    /// 1,470-pattern population of a 10+4 code is ~150 KB). Lookup cost is
+    /// the lock and `Arc` traffic; a cheaper hasher measured no faster.
     fn decode_plan(&self, key: PresentSet) -> Arc<DecodePlan> {
         if let Some(plan) = self
             .plans
@@ -672,36 +669,13 @@ impl ReedSolomon {
             }
         }
         debug_assert_eq!(chosen.len(), k);
-        // chosen_values = sub × data  =>  data = sub⁻¹ × chosen_values.
-        let sub = self.matrix.select_rows(&chosen);
-        let inverted = sub.invert().expect(
-            "any k rows of the systematic matrix are invertible (MDS; see matrix::systematic)",
-        );
-        let mut rows = Vec::new();
-        let mut missing_data = 0;
-        for d in 0..k {
-            if !present(d) {
-                rows.extend_from_slice(inverted.row(d));
-                missing_data += 1;
-            }
-        }
-        // Missing parity over the same present shards: parity_p = row_p ×
-        // data = (row_p × sub⁻¹) × chosen_values, so the coefficient row is
-        // the vector-matrix product of the encoding row with the inverse.
-        let mut missing_parity = 0;
-        for p in k..total {
-            if !present(p) {
-                let prow = self.matrix.row(p);
-                for j in 0..k {
-                    let mut acc = 0u8;
-                    for (d, &pc) in prow.iter().enumerate() {
-                        acc ^= gf::mul(pc, inverted.get(d, j));
-                    }
-                    rows.push(acc);
-                }
-                missing_parity += 1;
-            }
-        }
+        // Every shard is the value of one degree-< k polynomial at its own
+        // index, so missing data and missing parity are both evaluations of
+        // the polynomial through the chosen shards.
+        let missing: Vec<usize> = (0..total).filter(|&idx| !present(idx)).collect();
+        let missing_data = missing.iter().filter(|&&idx| idx < k).count();
+        let missing_parity = missing.len() - missing_data;
+        let rows = matrix::interpolation_rows(&chosen, &missing);
         DecodePlan {
             rows,
             missing_data,
