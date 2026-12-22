@@ -488,7 +488,7 @@ impl ReedSolomon {
                 let g = (m - p0).min(VERIFY_GROUP);
                 {
                     let mut outs: RowVec<&mut [u8]> = RowVec::new();
-                    for chunk in buf.chunks_exact_mut(VERIFY_CHUNK).take(g) {
+                    for chunk in buf.as_chunks_mut::<VERIFY_CHUNK>().0.iter_mut().take(g) {
                         outs.push(&mut chunk[..c]);
                     }
                     self.kernel.mul_add_rows(
@@ -498,7 +498,7 @@ impl ReedSolomon {
                         false,
                     );
                 }
-                for (r, chunk) in buf.chunks_exact(VERIFY_CHUNK).take(g).enumerate() {
+                for (r, chunk) in buf.as_chunks::<VERIFY_CHUNK>().0.iter().take(g).enumerate() {
                     if chunk[..c] != refs[k + p0 + r][off..off + c] {
                         return false;
                     }
